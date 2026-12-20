@@ -278,7 +278,9 @@ try {
             # Optional entries of the newer file format
             $schemaVersion     = $(if ($parsedJson | Get-Member 'schemaVersion') { [Int] $parsedJson.schemaVersion } else { 1 })
             $storedIteration   = $(if ($parsedJson | Get-Member 'iteration') { [Int] $parsedJson.iteration } else { 0 })
-            $remainingCores    = $(if ($parsedJson | Get-Member 'remainingCoreOrder') { @([Array] $parsedJson.remainingCoreOrder) } else { @() })
+            # The @() has to be the outermost part here: the $() around the if returns a single entry as a scalar value
+            # and an empty array as $null, and neither of these has a Count property in strict mode
+            $remainingCores    = @($(if ($parsedJson | Get-Member 'remainingCoreOrder') { $parsedJson.remainingCoreOrder }))
 
             $autoModeInfoFromJson = $parsedJson
             break
