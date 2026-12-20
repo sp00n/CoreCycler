@@ -5218,9 +5218,17 @@ function Show-DiscardedAutoModeResults {
         Write-Text('')
         Write-ColorText('There is a leftover state file from a previous Automatic Test Mode run.') Yellow
         Write-ColorText('It already contained values for the following cores:') Yellow
-        Write-ColorText('knownGoodValues = ' + $previousValuesString) Cyan
-        Write-ColorText('You can add this line to the [AutomaticTestMode] section of your config file if you') Yellow
-        Write-ColorText('do not want these cores to be tested again.') Yellow
+
+        # The "knownGoodValues" setting is not supported for an Intel processor, so we only display the values there
+        if ($isIntelProcessor) {
+            Write-ColorText($previousValuesString) Cyan
+        }
+        else {
+            Write-ColorText('knownGoodValues = ' + $previousValuesString) Cyan
+            Write-ColorText('You can add this line to the [AutomaticTestMode] section of your config file if you') Yellow
+            Write-ColorText('do not want these cores to be tested again.') Yellow
+        }
+
         Write-Text('')
 
         return
