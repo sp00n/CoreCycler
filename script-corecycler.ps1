@@ -4737,20 +4737,28 @@ function Save-AutoModeState {
     # Keep the previous generation of the file around, it is only replaced by the next successful save
     # A hard reset can leave the current file present but not yet flushed to the disk, in which case we can still
     # fall back to this one
-    # For the same reason only a valid file may become the backup generation: if the current file is broken (so the
+    # For the same reason a broken file must not become the backup generation: if the current file is broken (so the
     # run was resumed from the backup generation), moving it would replace the only valid file that is left
+    # Broken means that the file could be read, but doesn't contain a usable state. A file that just cannot be read at
+    # the moment (e.g. because another program is accessing it) is still moved, as it may very well be valid
     if (Test-Path -LiteralPath $autoModeFile -PathType Leaf) {
-        $currentFileIsValid = $true
+        $currentFileWasRead  = $false
+        $currentFileIsBroken = $false
 
         try {
+            $null = [System.IO.File]::ReadAllText($autoModeFile)
+            $currentFileWasRead = $true
+
             $null = Get-ParsedAutoModeFile -filePath $autoModeFile
         }
         catch {
-            $currentFileIsValid = $false
-            Write-DebugText('The current .automode file is not valid, keeping the existing backup generation')
+            $currentFileIsBroken = $currentFileWasRead
         }
 
-        if ($currentFileIsValid) {
+        if ($currentFileIsBroken) {
+            Write-DebugText('The current .automode file is broken, keeping the existing backup generation')
+        }
+        else {
             $null = Move-Item -LiteralPath $autoModeFile -Destination $autoModeFileBak -Force
         }
     }
