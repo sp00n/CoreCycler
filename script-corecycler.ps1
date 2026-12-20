@@ -4737,8 +4737,22 @@ function Save-AutoModeState {
     # Keep the previous generation of the file around, it is only replaced by the next successful save
     # A hard reset can leave the current file present but not yet flushed to the disk, in which case we can still
     # fall back to this one
+    # For the same reason only a valid file may become the backup generation: if the current file is broken (so the
+    # run was resumed from the backup generation), moving it would replace the only valid file that is left
     if (Test-Path -LiteralPath $autoModeFile -PathType Leaf) {
-        $null = Move-Item -LiteralPath $autoModeFile -Destination $autoModeFileBak -Force
+        $currentFileIsValid = $true
+
+        try {
+            $null = Get-ParsedAutoModeFile -filePath $autoModeFile
+        }
+        catch {
+            $currentFileIsValid = $false
+            Write-DebugText('The current .automode file is not valid, keeping the existing backup generation')
+        }
+
+        if ($currentFileIsValid) {
+            $null = Move-Item -LiteralPath $autoModeFile -Destination $autoModeFileBak -Force
+        }
     }
 
     # Now rename the file
