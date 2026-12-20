@@ -4514,6 +4514,7 @@ function Get-ParsedAutoModeFile {
         'resultsFile'        = ''
         'iteration'          = 1
         'resumeAttempts'     = 0
+        'maxTestsPerCore'    = 0
         'remainingCoreOrder' = @()
         'coreStates'         = $null
     }
@@ -4540,6 +4541,10 @@ function Get-ParsedAutoModeFile {
 
     if ($autoModeInfoFromJson | Get-Member 'resumeAttempts') {
         $autoModeInfo['resumeAttempts'] = [Math]::Max(0, [Int] $autoModeInfoFromJson.resumeAttempts)
+    }
+
+    if ($autoModeInfoFromJson | Get-Member 'maxTestsPerCore') {
+        $autoModeInfo['maxTestsPerCore'] = [Int64] $autoModeInfoFromJson.maxTestsPerCore
     }
 
     if ($autoModeInfoFromJson | Get-Member 'remainingCoreOrder') {
@@ -4691,6 +4696,7 @@ function Save-AutoModeState {
         'resultsFile'        = $autoModeResultsFileFullPath
         'iteration'          = $autoModeCurrentIteration
         'resumeAttempts'     = $autoModeResumeAttempts
+        'maxTestsPerCore'    = [Int64] $maxTestsPerCoreSanityLimit
         'remainingCoreOrder' = @($autoModeRemainingCoreOrder)
         'coreStates'         = $coreStatesForFile
     }
@@ -6487,6 +6493,7 @@ function Initialize-AutomaticTestMode {
                 $Script:resumedCoreOrder            = @($autoModeInfo['remainingCoreOrder'])
                 $Script:useResumedCoreOrder         = $true
                 $Script:autoModeResultsFileFullPath = [String] $autoModeInfo['resultsFile']
+                $Script:maxTestsPerCoreSanityLimit  = $autoModeInfo['maxTestsPerCore']
 
                 # Keep the restored values, so that a crash before the first core has been started doesn't lose them
                 $Script:autoModeCurrentIteration   = $Script:resumedIteration
@@ -6621,7 +6628,12 @@ function Initialize-AutomaticTestMode {
         $largestDistance = [Math]::Max($largestDistance, [Math]::Abs([Int] $_ - $maxValueSetting))
     }
 
-    $Script:maxTestsPerCoreSanityLimit = (([Math]::Ceiling($largestDistance / $incrementByValue) + 2) * $passesToConfirmCoreValue) + 10
+    $calculatedSanityLimit = (([Math]::Ceiling($largestDistance / $incrementByValue) + 2) * $passesToConfirmCoreValue) + 10
+
+    # After a resume, the limit of the interrupted run has been restored from the .automode file, and we must not go
+    # below it: the values have already been increased by then, so the calculation above starts with a smaller distance
+    # and results in a lower limit, while the test runs of a core are still being counted from the very first start
+    $Script:maxTestsPerCoreSanityLimit = [Math]::Max([Double] $maxTestsPerCoreSanityLimit, [Double] $calculatedSanityLimit)
 
     Write-DebugText('The internal safety limit for the number of tests per core: ' + $maxTestsPerCoreSanityLimit)
 
