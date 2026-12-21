@@ -9914,6 +9914,93 @@ function Initialize-yCruncher {
 
 <#
 .DESCRIPTION
+    Write the reason why y-cruncher could not be started to the log file
+    The output of the logging wrapper is only visible in its own window, which is gone again when the start fails
+    So the wrapper is started once more without a window, to be able to read its output and its exit code
+.PARAMETER command
+    [String] The command that was used to start y-cruncher
+.OUTPUTS
+    [Void]
+#>
+function Write-YCruncherStartDiagnostics {
+    param(
+        [Parameter(Mandatory=$true)] [String] $command
+    )
+
+    # Without the logging wrapper there is no output that we could read
+    if (!$isYCruncherWithLogging) {
+        return
+    }
+
+    # Everything after the path to the wrapper are the arguments it was started with
+    $wrapperPath   = $helpersPathAbsolute + 'WriteConsoleToWriteFileWrapper.exe'
+    $wrapperMarker = '"' + $wrapperPath + '"'
+    $markerIndex   = $command.IndexOf($wrapperMarker)
+
+    if ($markerIndex -lt 0) {
+        return
+    }
+
+    $diagnosticProcess = $null
+
+    try {
+        $startInfo                        = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName               = $wrapperPath
+        $startInfo.Arguments              = $command.Substring($markerIndex + $wrapperMarker.Length).Trim()
+        $startInfo.UseShellExecute        = $false
+        $startInfo.CreateNoWindow         = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError  = $true
+
+        $diagnosticProcess           = New-Object System.Diagnostics.Process
+        $diagnosticProcess.StartInfo = $startInfo
+        $null = $diagnosticProcess.Start()
+
+        $stdOutTask = $diagnosticProcess.StandardOutput.ReadToEndAsync()
+        $stdErrTask = $diagnosticProcess.StandardError.ReadToEndAsync()
+
+        # A start that fails ends within a moment, a start that works keeps on running
+        if ($diagnosticProcess.WaitForExit(5000)) {
+            $exitCode = $diagnosticProcess.ExitCode
+            Write-ColorText('Started without a window, the y-cruncher wrapper ended with the exit code ' + $exitCode + ' (0x' + ('{0:X8}' -f $exitCode) + ')') Yellow
+        }
+        else {
+            Write-ColorText('Started without a window, y-cruncher keeps on running, so only the regular start fails') Yellow
+
+            # y-cruncher has inherited the output of the wrapper, so both of them need to end before it can be read
+            # Only the processes that were started here are ended. A y-cruncher from the regular start that is just
+            # late is left alone
+            Get-CimInstance Win32_Process -Filter ('ParentProcessId = ' + $diagnosticProcess.Id) -ErrorAction Ignore | ForEach-Object {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore
+            }
+
+            Stop-Process -Id $diagnosticProcess.Id -Force -ErrorAction Ignore
+        }
+
+        foreach ($outputTask in @($stdOutTask, $stdErrTask)) {
+            if ($outputTask.Wait(3000) -and ![String]::IsNullOrWhiteSpace($outputTask.Result)) {
+                Write-VerboseText('The output of the y-cruncher wrapper:')
+
+                $outputTask.Result -Split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 } | ForEach-Object {
+                    Write-VerboseText('    ' + $_)
+                }
+            }
+        }
+    }
+    catch {
+        Write-ColorText('Could not find out why y-cruncher did not start: ' + $_) Yellow
+    }
+    finally {
+        if ($diagnosticProcess) {
+            $diagnosticProcess.Dispose()
+        }
+    }
+}
+
+
+
+<#
+.DESCRIPTION
     Open y-cruncher and set global script variables
 .PARAMETER overrideNumberOfThreads
     [Int] If this is set, use this value instead of $settings.General.numberOfThreads for the expected number of threads
@@ -9954,14 +10041,49 @@ function Start-yCruncher {
     Write-DebugText('Trying to start the stress test with the command:')
     Write-DebugText($command)
 
-    $processId = [Microsoft.VisualBasic.Interaction]::Shell($command, $windowBehaviour)
+    # y-cruncher may not come up at all: this has been seen when the test was resumed right after a reboot, where neither
+    # its window nor its log file appeared. So we try to start it more than once before giving up
+    $startedProcessName = $stressTestPrograms[$settings.General.stressTestProgram]['processName']
+    $maxStartAttempts   = 3
 
+    for ($startAttempt = 1; $startAttempt -le $maxStartAttempts; $startAttempt++) {
+        $processId  = [Microsoft.VisualBasic.Interaction]::Shell($command, $windowBehaviour)
+        $hasStarted = $false
 
-    # This might be necessary to correctly read the process. Or not
-    Start-Sleep -Milliseconds 500
+        # Wait for up to five seconds for the process to appear
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 250
+
+            if (Get-Process $startedProcessName -ErrorAction Ignore) {
+                # A process that fails during its start is gone again within a moment
+                Start-Sleep -Milliseconds 1000
+                $hasStarted = [Bool] (Get-Process $startedProcessName -ErrorAction Ignore)
+                break
+            }
+        }
+
+        if ($hasStarted) {
+            break
+        }
+
+        Write-ColorText('y-cruncher could not be started (try ' + $startAttempt + ' of ' + $maxStartAttempts + ')') Yellow
+        Write-YCruncherStartDiagnostics -command $command
+
+        if ($startAttempt -lt $maxStartAttempts) {
+            Start-Sleep -Seconds 5
+
+            # It may just have been slow, a second instance must not be started then
+            if (Get-Process $startedProcessName -ErrorAction Ignore) {
+                Write-VerboseText('y-cruncher has appeared in the meantime, not starting it again')
+                break
+            }
+        }
+    }
+
 
     # Get the main window and stress test processes, as well as the main window handle
     # This also works for windows minimized to the tray
+    # If y-cruncher still isn't running, this exits the script with a fatal error
     Get-StressTestProcessInformation $true $overrideNumberOfThreads
 
     # This is to find the exact counter path, as you might have multiple processes with the same name
