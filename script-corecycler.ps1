@@ -10466,15 +10466,6 @@ function Resolve-StressTestProgrammIsRunningError {
 
     # There is an error message
     if ($ExceptionObj.Exception -and $ExceptionObj.Exception.Message -eq 'StressTestError') {
-        if ($checkType -eq 'LAST_ERROR_CHECK') {
-            # Try to close the stress test program process if it is still running
-            Write-VerboseText('Trying to close the stress test program to re-start it')
-
-            # Set the flag to only stop the stress test program if possible
-            Close-StressTestProgram $true
-        }
-
-
         # If the stopOnError flag is set, stop at this point
         # But leave the stress test program open if possible
         # Only stop the testing process if we're not using Automatic Test Mode (fixes #110)

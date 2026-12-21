@@ -1,0 +1,243 @@
+# Tests for the main loop, which runs the stress test on one core after the other
+# The time, the log file of the stress test program and the Windows Event Log are simulated, the rest is the real code
+param($Main, $Helper, $WorkDir)
+
+. (Join-Path $PSScriptRoot 'common.ps1')
+. (Get-ScriptVariables $Main)
+. (Get-ScriptFunctions $Main @(
+    'Convert-SettingToNumber', 'Convert-RuntimePerCoreSetting', 'Import-Settings'
+    'Get-FormattedRuntimePerCoreString', 'Get-EstimatedYCruncherRuntimePerCore'
+    'Get-NewLogfileEntries', 'Test-StressTestProgrammIsRunning', 'Add-ToErrorCollection'
+    'Resolve-StressTestProgrammIsRunningError', 'Test-AutomaticTestModeIncrease'
+    'Get-LastWheaError', 'Compare-WheaErrorEntries', 'Convert-WheaMessageToApicId', 'Convert-WheaMessageToCoreId'
+))
+
+# The main loop isn't a function, but it has a name
+$isCoreRunner = { $args[0] -is [System.Management.Automation.Language.LabeledStatementAst] -and $args[0].Label -eq 'LoopCoreRunner' }
+$coreRunner   = [ScriptBlock]::Create((Get-ScriptAst $Main).Find($isCoreRunner, $true).Extent.Text)
+
+
+# The simulation
+$now                   = [DateTime] '2026-01-01'
+$pendingLogLines       = [System.Collections.Queue]::new()
+$wheaEvents            = @()
+$coreResults           = [System.Collections.ArrayList]::new()
+$programIsRunning      = $true
+$stressTestLogFilePath = Join-Path $WorkDir 'stresstest.log'
+
+function Get-Date($format) {
+    return $(if ($format) { $now.ToString($format) } else { $now })
+}
+
+function Start-Sleep($seconds = 0, $milliseconds = 0) {
+    $Script:now = $now.AddSeconds($seconds).AddMilliseconds($milliseconds)
+
+    while ($pendingLogLines.Count -gt 0 -and $pendingLogLines.Peek().Time -le $now) {
+        [System.IO.File]::AppendAllText($stressTestLogFilePath, $pendingLogLines.Dequeue().Line + "`r`n")
+    }
+}
+
+function Get-WinEvent {
+    [CmdletBinding()]
+    param($filterHashtable, $maxEvents)
+
+    return $wheaEvents | Where-Object { $_.TimeCreated -le $now } | Sort-Object RecordId -Descending | Select-Object -First $maxEvents
+}
+
+# This is called for everything that happens to a core, so it is a good way to get the results
+function Write-AppEventLog($type, $infoString1) {
+    $null = $infoString1 -Match '\d+'
+    [Void] $coreResults.Add(($type -Replace 'core_', '') + ' ' + $Matches[0])
+}
+
+# The stress test program
+function Get-Process { if ($programIsRunning) { return [PSCustomObject] @{ 'Id' = 1 } } }
+function Get-StressTestProgramAffinities { return $cpuNumbersArray }
+
+function Set-StressTestProgramAffinities($cpuArray) {
+    if (!$programIsRunning) {
+        throw('The stress test program is not running')
+    }
+
+    return $cpuArray
+}
+
+function Close-StressTestProgram {
+    $Script:programIsRunning = $false
+    [Void] $coreResults.Add('program closed')
+}
+
+function Start-StressTestProgram {
+    $Script:programIsRunning = $true
+    [Void] $coreResults.Add('program started')
+}
+
+# This is called for unexpected errors
+function Write-ErrorText($errorArray) { throw($errorArray[0].Exception.Message) }
+
+
+<#
+.DESCRIPTION
+    Run the main loop with a simulated stress test
+.PARAMETER program
+    [String] prime95 or ycruncher
+.PARAMETER cores
+    [Int[]] The cores to test
+.PARAMETER log
+    [Hashtable] The lines that the stress test program adds to its log file. The key is the time in seconds after the start
+.PARAMETER whea
+    [Hashtable] The WHEA errors. The key is the time in seconds after the start, the value is the core that reports it
+    A core of -1 is an error that doesn't come from a core, but e.g. from a PCI Express device
+.PARAMETER runtime
+    [Int] The runtime per core in seconds. For the automatic runtime, this is the maximum
+.PARAMETER fixedRuntime
+    [Switch] Don't use the automatic runtime
+.PARAMETER threads
+    [Int] The number of threads
+.PARAMETER sizes
+    [Int[]] The FFT sizes to test with Prime95
+.PARAMETER tests
+    [String[]] The tests to run with y-cruncher
+.OUTPUTS
+    [String[]] What happened to the cores and the program: "started 0", "whea 0", "error 0", "finished 0", "program closed", ...
+#>
+function Start-CoreRunner {
+    param(
+        [String] $program = 'ycruncher',
+        [Int[]] $cores = @(0),
+        [Hashtable] $log = @{},
+        [Hashtable] $whea = @{},
+        [Int] $runtime = 24 * 60 * 60,
+        [Switch] $fixedRuntime,
+        [Int] $threads = 1,
+        [Int[]] $sizes = @(4, 8),
+        [String[]] $tests = @('N63', 'VT3')
+    )
+
+    $settings = Import-Settings 'DEFAULT'
+    $settings.General.suspendPeriodically = 0
+    $settings.General.flashOnError        = 0
+    $settings.General.beepOnError         = 0
+    $settings.General.numberOfThreads     = $threads
+    $settings.General.runtimePerCore      = $(if ($fixedRuntime) { $runtime } else { 'auto' })
+    $settings.yCruncher.tests             = $tests
+
+    # The simulation
+    $recordId                = 100
+    $startDate               = $now
+    $Script:pendingLogLines  = [System.Collections.Queue]::new()
+    $Script:wheaEvents       = @()
+
+    foreach ($entry in ($log.GetEnumerator() | Sort-Object Name)) {
+        foreach ($line in $entry.Value) {
+            $pendingLogLines.Enqueue(@{ 'Time' = $startDate.AddSeconds($entry.Name); 'Line' = $line })
+        }
+    }
+
+    foreach ($entry in ($whea.GetEnumerator() | Sort-Object Name)) {
+        $Script:wheaEvents += [PSCustomObject] @{
+            'RecordId'    = $recordId++
+            'TimeCreated' = $startDate.AddSeconds($entry.Name)
+            'Id'          = $(if ($entry.Value -lt 0) { 17 } else { 19 })
+            'Message'     = 'A corrected hardware error has occurred.'
+            'Properties'  = @([PSCustomObject] @{ 'Value' = 1 }, [PSCustomObject] @{ 'Value' = $entry.Value * 2 })
+        }
+    }
+
+    $coreResults.Clear()
+    $Script:programIsRunning = $true
+    [System.IO.File]::WriteAllText($stressTestLogFilePath, '')
+
+    # The values that the main script sets before it starts with the first core
+    $isPrime95                         = ($program -eq 'prime95')
+    $isYCruncher                       = ($program -eq 'ycruncher')
+    $isYCruncherWithLogging            = $isYCruncher
+    $selectedStressTestProgram         = $program
+    $fftSubarray                       = @($sizes | ForEach-Object { $_ * 1024 })
+    $scriptStartDate                   = $now
+    $iteration                         = 1
+    $isHyperthreadingEnabled           = $true
+    $expectedUsagePerCore              = 100 / 32
+    $lowerLimitForProcessUsage         = 0.5
+    $disableCpuUtilizationCheck        = 1
+    $canUseWindowsEventLog             = $true
+    $stressTestProcess                 = [PSCustomObject] @{ 'PriorityClass' = 'Normal' }
+    $useAutomaticRuntimePerCore        = !$fixedRuntime
+    $runtimePerCore                    = $runtime
+    $cpuCheckIterations                = [Math]::Max(1, [Math]::Floor($runtimePerCore / $tickInterval))
+    $runtimeRemaining                  = [Math]::Max(0, $runtimePerCore - ($cpuCheckIterations * $tickInterval))
+    $numAvailableCores                 = $cores.Count
+    [System.Collections.ArrayList] $coreTestOrderArray = $cores
+
+    $Script:coresInfo                  = @{ 'apicIdToCore' = @{}; 'coreToCpus' = @{} }
+    $Script:coresWithWheaErrorsCounter = @{}
+    $Script:coresWithErrorsCounter     = @{}
+    $Script:coresWithError             = @()
+    $Script:previousFileSize           = 0
+    $Script:lastFilePosition           = 0
+    $Script:lineCounter                = 0
+    $Script:allLogEntries.Clear()
+
+    for ($core = 0; $core -lt 16; $core++) {
+        $coresInfo['coreToCpus'][$core]             = @(($core * 2), ($core * 2 + 1))
+        $coresInfo['apicIdToCore'][$core * 2]       = $core
+        $coresInfo['apicIdToCore'][$core * 2 + 1]   = $core
+        $Script:coresWithWheaErrorsCounter[$core]   = 0
+        $Script:coresWithErrorsCounter[$core]       = 0
+    }
+
+    $Script:storedWheaError = Get-LastWheaError
+
+    $null = . $coreRunner
+
+    return $coreResults.ToArray()
+}
+
+
+Test-Case 'the automatic runtime ends when all y-cruncher tests have passed' {
+    $results = Start-CoreRunner -cores 0, 1 -log @{
+         60 = 'Running N63: Passed'
+        120 = 'Running VT3: Passed'
+        180 = 'Running N63: Passed'
+        240 = 'Running VT3: Passed'
+    }
+
+    Assert-Equal @('started 0', 'finished 0', 'started 1', 'finished 1') $results
+    Assert-Output 'All tests have been run for this core, proceeding to the next one'
+}
+
+Test-Case 'the automatic runtime ends when all FFT sizes have passed' {
+    $results = Start-CoreRunner -program 'prime95' -cores 0, 1 -log @{
+         60 = 'Self-test 4K passed!'
+        120 = 'Self-test 8K passed!'
+        180 = 'Self-test 4K passed!'
+        240 = 'Self-test 8K passed!'
+    }
+
+    Assert-Equal @('started 0', 'finished 0', 'started 1', 'finished 1') $results
+    Assert-Output 'All FFT sizes have been tested for this core, proceeding to the next one'
+}
+
+Test-Case 'y-cruncher keeps on running after an error' {
+    # The first error is found during the test, the second one by the last check at the end of the test
+    $results = Start-CoreRunner -cores 0, 1, 2 -fixedRuntime -runtime 65 -log @{
+        21 = 'Error(s) encountered on logical core 2'
+        93 = 'Error(s) encountered on logical core 2'
+    }
+
+    Assert-Equal @('started 0', 'error 0', 'started 1', 'error 1', 'started 2', 'finished 2') $results
+}
+
+Test-Case 'Prime95 is restarted after an error' {
+    $errorMessage = 'FATAL ERROR: Rounding was 0.5, expected less than 0.4', 'Hardware failure detected running 8K FFT size, consult stress.txt file.'
+    $results      = Start-CoreRunner -program 'prime95' -cores 0, 1, 2 -fixedRuntime -runtime 65 -log @{ 21 = $errorMessage; 93 = $errorMessage }
+
+    Assert-Equal @(
+        'started 0', 'error 0', 'program closed', 'program started'
+        'started 1', 'error 1', 'program closed', 'program started'
+        'started 2', 'finished 2'
+    ) $results
+}
+
+
+Complete-Tests
