@@ -10113,6 +10113,36 @@ function Close-yCruncher {
     else {
         Write-VerboseText('y-cruncher closed')
     }
+
+    Skip-ClosedYCruncherLogOutput
+}
+
+
+
+<#
+.DESCRIPTION
+    Mark the output that y-cruncher has written until it was closed as already processed
+    y-cruncher keeps on running after an error, so it may write more output between our last look at its log file
+    and the moment it is closed. The next start writes to the same log file, and without this the left over output
+    would be read as the output of that next start: an error message of a test run that has already been handled
+    would be counted a second time, against the next core or the next Curve Optimizer value
+.PARAMETER
+    [Void]
+.OUTPUTS
+    [Void]
+#>
+function Skip-ClosedYCruncherLogOutput {
+    # The log file is only known once the stress test program has been set up
+    if (!$isYCruncherWithLogging -or !$stressTestLogFilePath) {
+        return
+    }
+
+    Get-NewLogfileEntries
+
+    if ($newLogEntries.Count -gt 0) {
+        Write-DebugText('Ignoring these ' + $newLogEntries.Count + ' log file entries, they were written by the y-cruncher process that has been closed')
+        $Script:newLogEntries = [System.Collections.ArrayList]::new()
+    }
 }
 
 
@@ -11502,12 +11532,15 @@ function Test-StressTestProgrammIsRunning {
         # Look for the line the error message appears in
         $errorResults = $newLogEntries | Where-Object { $_.Line -Match '.*error\(s\).*' } | Select-Object -Last 1
 
+        # The error message may also be further up than the last 20 rows, all of these rows are used then
+        $lastLineNumber = 20
+
         if ($errorResults) {
-            $lastLineEntry  = $lastTwentyRows | Select-String -Pattern $errorResults.Line -SimpleMatch | Select-Object -First 1 | Select-Object Line, LineNumber
-            $lastLineNumber = $lastLineEntry.LineNumber
-        }
-        else {
-            $lastLineNumber = 20
+            $lastLineEntry = $lastTwentyRows | Select-String -Pattern $errorResults.Line -SimpleMatch | Select-Object -First 1 | Select-Object Line, LineNumber
+
+            if ($lastLineEntry) {
+                $lastLineNumber = $lastLineEntry.LineNumber
+            }
         }
 
 
