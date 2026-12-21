@@ -171,6 +171,7 @@ $voltageValueForNotTestedCores           = 0
 $defaultVoltageIncrementValues           = @{ 'AMD' = 1; 'INTEL' = 5 }
 $voltageStartingValues                   = @()
 $voltageCurrentValues                    = @()
+$appliedCurveOptimizerValues             = @()
 $coresWithIncreasedVoltageValue          = [System.Collections.ArrayList]::new()
 $coresWithErrorAndMaxVoltageValue        = [System.Collections.ArrayList]::new()
 $numCoresWithIncreasedVoltageValue       = 0
@@ -5922,12 +5923,26 @@ function Set-CurveOptimizerValues {
             }
 
 
-            Write-DebugText('Curve Optimizer values successfuly set:')
+            Write-DebugText('The output of the program:')
 
             $stdOutLines = @($stdOut -Split '\r?\n')
             $stdOutLines | ForEach-Object {
                 Write-DebugText($_)
             }
+
+
+            # The program doesn't notice if the processor has rejected a value, so check which values are really applied now
+            $Script:appliedCurveOptimizerValues = @(Get-CurveOptimizerValues)
+
+            if (($appliedCurveOptimizerValues -Join ',') -ne $coString) {
+                $msg  = 'The processor did not apply the values.'
+                $msg += [Environment]::NewLine + 'Values to set:  ' + $coString
+                $msg += [Environment]::NewLine + 'Current values: ' + ($appliedCurveOptimizerValues -Join ',')
+
+                Select-ErrorHandling $msg
+            }
+
+            Write-DebugText('Curve Optimizer values successfuly set')
 
 
             # Break the for loop if everything was succesful
@@ -5937,6 +5952,27 @@ function Set-CurveOptimizerValues {
     catch {
         throw('Could not set the Curve Optimizer values!' + [Environment]::NewLine + 'Reason: ' + $_)
     }
+}
+
+
+
+<#
+.DESCRIPTION
+    Check if the Curve Optimizer values that we have set are still applied
+    For example, some laptops reset them to the values from the BIOS after a while
+.OUTPUTS
+    [Bool] Also $false if the current values cannot be read
+#>
+function Test-CurveOptimizerValuesApplied {
+    try {
+        $currentValues = @(Get-CurveOptimizerValues)
+    }
+    catch {
+        Write-VerboseText($_)
+        return $false
+    }
+
+    return ($currentValues -Join ',') -eq ($appliedCurveOptimizerValues -Join ',')
 }
 
 
@@ -14716,6 +14752,10 @@ try {
                 Start-Sleep -Seconds $runtimeRemaining
             }
 
+            # Check if this core was really running with the values that we have set
+            # This takes a moment and the test is still running, so do it before the last error check
+            $hasCorrectValues = (!$useCurveOptimizer -or (Test-CurveOptimizerValuesApplied))
+
             # One last check
             try {
                 Write-VerboseText('One last error check before finishing this core')
@@ -14763,6 +14803,17 @@ try {
             $runtimeArrayCore += ($differenceCore.Minutes.ToString().PadLeft(2, '0') + 'm')
             $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
             $runTimeStringCore = $runtimeArrayCore -Join ' '
+
+            # The test is worthless if the core wasn't running with the values that we have set
+            if (!$hasCorrectValues) {
+                Write-ColorText('           WARNING: Something else has changed the Curve Optimizer values during this test!') Yellow
+                Write-ColorText('           This test doesn''t count, setting the values again and proceeding to the next core') Yellow
+
+                Set-NewVoltageValues
+
+                $Script:coresWithIncompleteTest += $actualCoreNumber
+                continue LoopCoreRunner
+            }
 
             # The automatic runtime has a time limit, but reaching it doesn't mean that this core has passed
             if ($useAutomaticRuntimePerCore -and !$proceedToNextCore) {

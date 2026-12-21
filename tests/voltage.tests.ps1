@@ -4,12 +4,14 @@ param($Main, $Helper, $WorkDir)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Get-ScriptVariables $Main)
-. (Get-ScriptFunctions $Main 'Get-CurveOptimizerValues', 'Set-CurveOptimizerValues', 'Set-NewVoltageValues')
+. (Get-ScriptFunctions $Main 'Get-CurveOptimizerValues', 'Set-CurveOptimizerValues', 'Test-CurveOptimizerValuesApplied', 'Set-NewVoltageValues')
 
 function Start-Sleep {}
 
 # The simulated processor
 $cpuValues        = @()    # The Curve Optimizer values
+$cpuMinimum       = -50    # The lowest value that the processor accepts
+$canReadValues    = $true
 $numFailuresToSet = 0      # How many attempts to set the values will fail
 
 function New-Object($typeName) {
@@ -24,8 +26,11 @@ function New-Object($typeName) {
         $stdOut = ''
         $stdErr = ''
 
-        if ($this.StartInfo.Arguments -eq '--get-offsets-terse') {
+        if ($this.StartInfo.Arguments -eq '--get-offsets-terse' -and $canReadValues) {
             $stdOut = "Current PBO offsets:`r`n" + ($cpuValues -Join ',') + "`r`n"
+        }
+        elseif ($this.StartInfo.Arguments -eq '--get-offsets-terse') {
+            $this.ExitCode = 8
         }
         elseif ($numFailuresToSet -gt 0) {
             $Script:numFailuresToSet--
@@ -33,8 +38,10 @@ function New-Object($typeName) {
             $stdErr = "Did not find the expected amount of cores for mapping`r`n"
         }
         else {
-            $Script:cpuValues = @($this.StartInfo.Arguments.Replace('--offset ', '') -Split ',')
-            $stdOut = "Set logical core 0, physical core 0 offset to " + $cpuValues[0] + "!`r`n"
+            # The real program shows the same output if the processor rejects a value
+            $newValues = @($this.StartInfo.Arguments.Replace('--offset ', '') -Split ',')
+            $Script:cpuValues = for ($i = 0; $i -lt $newValues.Count; $i++) { $(if ([Int] $newValues[$i] -lt $cpuMinimum) { $cpuValues[$i] } else { $newValues[$i] }) }
+            $stdOut = "Set logical core 0, physical core 0 offset to " + $newValues[0] + "!`r`n"
         }
 
         $this.StandardOutput = [System.IO.StringReader]::new($stdOut)
@@ -102,13 +109,44 @@ Test-Case 'setting the values is repeated if it has failed' {
     Assert-Equal @(-10, -20, -30, -40) $cpuValues
 }
 
-Test-Case 'the reason is included if the values cannot be set' {
+Test-Case 'the error message of ryzen-smu-cli is included if the values cannot be set' {
     $Script:numFailuresToSet = 5
     $errorMessage = Get-ErrorMessage { Set-NewVoltageValues }
 
     if ($errorMessage -notmatch 'Exit Code: 8' -or $errorMessage -notmatch 'Did not find the expected amount of cores') {
         throw('Unexpected error message: ' + $errorMessage)
     }
+}
+
+Test-Case 'a value that is rejected by the processor is an error' {
+    $Script:cpuValues  = @(0, 0, 0, 0)
+    $Script:cpuMinimum = -30
+    $errorMessage = Get-ErrorMessage { Set-NewVoltageValues }
+    $Script:cpuMinimum = -50
+
+    if ($errorMessage -notmatch 'Values to set:  -10,-20,-30,-40' -or $errorMessage -notmatch 'Current values: -10,-20,-30,0') {
+        throw('Unexpected error message: ' + $errorMessage)
+    }
+}
+
+Test-Case 'it is detected if something else has changed the values' {
+    $Script:cpuValues = @(0, 0, 0, 0)
+    Set-NewVoltageValues
+    Assert-Equal $true (Test-CurveOptimizerValuesApplied)
+
+    $Script:cpuValues = @(-10, -20, 0, -40)
+    Assert-Equal $false (Test-CurveOptimizerValuesApplied)
+}
+
+Test-Case 'the values also do not count as applied if they cannot be read' {
+    $Script:cpuValues = @(0, 0, 0, 0)
+    Set-NewVoltageValues
+
+    $Script:canReadValues = $false
+    $isApplied = Test-CurveOptimizerValuesApplied
+    $Script:canReadValues = $true
+
+    Assert-Equal $false $isApplied
 }
 
 

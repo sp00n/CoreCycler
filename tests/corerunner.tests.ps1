@@ -276,6 +276,38 @@ Test-Case 'reaching the time limit of the automatic runtime does not complete th
     Assert-Equal $true ($eventLogSummary -Match 'The test was not completed for:\s+- Core 0 \(1x\), Core 1 \(1x\)')
 }
 
+Test-Case 'a test does not count if the Curve Optimizer values have been changed by something else' {
+    function Test-CurveOptimizerValuesApplied { return ($currentlyTestedCore -ne 0) }
+    function Set-NewVoltageValues { [Void] $coreResults.Add('values set again') }
+
+    $useCurveOptimizer = $true
+    $results = Start-CoreRunner -cores 0, 1 -fixedRuntime -runtime 60
+
+    Assert-Equal @('started 0', 'values set again', 'started 1', 'finished 1') $results
+    Assert-Output 'WARNING: Something else has changed the Curve Optimizer values during this test!'
+    Assert-Output ('WARNING: The test was not completed for:' + [Environment]::NewLine + ' - Core 0 (1x)')
+
+    # The next core also needs the correct values if the time limit has been reached
+    Assert-Equal @('started 0', 'values set again', 'started 1') (Start-CoreRunner -cores 0, 1 -runtime 60)
+}
+
+Test-Case 'an error is not missed while the Curve Optimizer values are being checked' {
+    function Test-CurveOptimizerValuesApplied { Start-Sleep 2; return $true }
+
+    $useCurveOptimizer = $true
+    $log = @{
+         60 = 'Running N63: Passed'
+        120 = 'Running VT3: Passed'
+        180 = 'Running N63: Passed'
+        240 = 'Running VT3: Passed'
+    }
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') (Start-CoreRunner -cores 0, 1 -log $log -whea @{ 121 = 0 })
+
+    $log[121] = 'Error(s) encountered on logical core 2'
+    Assert-Equal @('started 0', 'error 0', 'started 1', 'finished 1') (Start-CoreRunner -cores 0, 1 -log $log)
+}
+
 Test-Case 'y-cruncher keeps on running after an error' {
     # The first error is found during the test, the second one by the last check at the end of the test
     $results = Start-CoreRunner -cores 0, 1, 2 -fixedRuntime -runtime 65 -log @{
