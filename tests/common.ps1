@@ -12,7 +12,7 @@ $terminalOutput = [System.Collections.ArrayList]::new()
 
 <#
 .DESCRIPTION
-    Get the global variables of the main script with their initial values, including the default settings
+    Get the parameters and global variables of the main script with their initial values, including the default settings
     Load them with the dot operator: . (Get-ScriptVariables $Main)
     The ones that need to run a command are skipped, e.g. to get the parent process
 .PARAMETER path
@@ -25,7 +25,10 @@ function Get-ScriptVariables {
         [Parameter(Mandatory=$true)] [String] $path
     )
 
-    $assignments = foreach ($statement in (Get-ScriptAst $path).EndBlock.Statements) {
+    $ast = Get-ScriptAst $path
+
+    $assignments  = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.Extent.Text + ' = ' + $_.DefaultValue.Extent.Text })
+    $assignments += foreach ($statement in $ast.EndBlock.Statements) {
         # The variables are defined before the functions
         if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) {
             break

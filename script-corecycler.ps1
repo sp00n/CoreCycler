@@ -2628,8 +2628,8 @@ function Test-IsVisualCInstalled {
 
 <#
 .DESCRIPTION
-    Check if the .NET 8 is installed
-    We specifically need .NET 8, only .NET 9 will not work
+    Check if .NET 8 or newer is installed
+    ryzen-smu-cli was built for .NET 8, but also runs with a newer version due to the "rollForward" entry in its .runtimeconfig.json
 .OUTPUTS
     [Bool]
 #>
@@ -2648,7 +2648,7 @@ function Test-IsDotNetInstalled {
     foreach ($versionString in $installedVersions) {
         $versionArr = $versionString -Split '\.'
 
-        if ($versionArr[0] -Match '^[\d\.]+$' -and [Int] $versionArr[0] -eq 8) {
+        if ($versionArr[0] -Match '^[\d\.]+$' -and [Int] $versionArr[0] -ge 8) {
             $found = $true
             break
         }
@@ -5414,9 +5414,19 @@ function Initialize-AutomaticTestMode {
     }
 
 
-    # We need PawnIO installed for Ryzen processors
+    # We need .NET and PawnIO installed for Ryzen processors, both are required by ryzen-smu-cli
     # Intel still uses WinRing0 for now
     if (!$isIntelProcessor) {
+        if (!(Test-IsDotNetInstalled)) {
+            Write-ColorText('FATAL ERROR: .NET 8 or newer could not be found on the system!') Red
+            Write-Text('')
+            Write-ColorText('The automatic voltage adjustment requires .NET to be able to set the Curve Optimizer values.') Yellow
+            Write-ColorText('You can download the .NET Runtime for Windows x64 here:') Yellow
+            Write-ColorText('https://dotnet.microsoft.com/en-us/download/dotnet/10.0') Cyan
+
+            Exit-WithFatalError
+        }
+
         if (!(Test-IsPawnIoInstalled)) {
             Write-Host('')
             Write-Host('FATAL ERROR: PawnIO could not be found on the system!') -ForegroundColor Red
@@ -12164,19 +12174,6 @@ if (!$hasDotNet3_5 -and !$hasDotNet4_0 -and !$hasDotNet4_x) {
     Write-Host('')
     Write-Host('You can download the .NET Framework here:') -ForegroundColor Yellow
     Write-Host('https://dotnet.microsoft.com/download/dotnet-framework') -ForegroundColor Cyan
-
-    Exit-WithFatalError
-}
-
-
-# Check if .NET 8 is installed
-# We need this for smu-ryzen-cli
-if (!(Test-IsDotNetInstalled)) {
-    Write-Host('')
-    Write-Host('FATAL ERROR: .NET 8 could not be found on the system!') -ForegroundColor Red
-    Write-Host('')
-    Write-Host('You can download .NET 8 for Windows x64 (the SDK or Runtime) here:') -ForegroundColor Yellow
-    Write-Host('https://dotnet.microsoft.com/en-us/download/dotnet/8.0') -ForegroundColor Cyan
 
     Exit-WithFatalError
 }
