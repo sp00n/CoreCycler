@@ -239,5 +239,91 @@ Test-Case 'Prime95 is restarted after an error' {
     ) $results
 }
 
+Test-Case 'a WHEA error shortly before the end of the automatic runtime is an error' {
+    $results = Start-CoreRunner -cores 0, 1 -whea @{ 119 = 0 } -log @{
+         60 = 'Running N63: Passed'
+        120 = 'Running VT3: Passed'
+        180 = 'Running N63: Passed'
+        240 = 'Running VT3: Passed'
+    }
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') $results
+}
+
+Test-Case 'an error directly after the last passed test is still an error of this core' {
+    $log = @{
+         60 = 'Running N63: Passed'
+        120 = 'Running VT3: Passed'
+        180 = 'Running N63: Passed'
+        240 = 'Running VT3: Passed'
+    }
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') (Start-CoreRunner -cores 0, 1 -log $log -whea @{ 120.3 = 0 })
+
+    $log[120.3] = 'Error(s) encountered on logical core 2'
+    Assert-Equal @('started 0', 'error 0', 'started 1', 'finished 1') (Start-CoreRunner -cores 0, 1 -log $log)
+}
+
+Test-Case 'a WHEA error shortly before the end of a fixed runtime is an error' {
+    $results = Start-CoreRunner -cores 0, 1 -fixedRuntime -runtime 65 -whea @{ 64 = 0 }
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') $results
+}
+
+Test-Case 'a WHEA error of the tested core is found if another core reports one right after it' {
+    $results = Start-CoreRunner -cores 0, 1 -fixedRuntime -runtime 60 -whea @{ 21 = 0; 22 = 0; 23 = 5 }
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') $results
+    Assert-Equal 3 $coresWithWheaErrorsCounter[0]
+    Assert-Output 'There are 3 new WHEA errors'
+}
+
+Test-Case 'a WHEA error of the tested core is found if another core reports hundreds of them after it' {
+    $whea = @{ 21 = 0 }
+
+    for ($i = 0; $i -lt 250; $i++) {
+        $whea[22 + $i / 100] = 5
+    }
+
+    $results = Start-CoreRunner -cores 0, 1 -fixedRuntime -runtime 60 -whea $whea
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') $results
+    Assert-Output 'There are 251 new WHEA errors'
+}
+
+Test-Case 'a WHEA error is not lost if the Event Log cannot be read a second time' {
+    function Get-WinEvent($filterHashtable, $maxEvents, $errorAction) {
+        if ($maxEvents -eq 1) {
+            return $wheaEvents | Where-Object { $_.TimeCreated -le $now } | Select-Object -Last 1
+        }
+    }
+
+    $results = Start-CoreRunner -cores 0, 1 -fixedRuntime -runtime 60 -whea @{ 21 = 0 }
+
+    Assert-Equal @('started 0', 'whea 0', 'error 0', 'started 1', 'finished 1') $results
+}
+
+Test-Case 'a WHEA error of another core is only a warning' {
+    $results = Start-CoreRunner -cores 0 -fixedRuntime -runtime 60 -whea @{ 21 = 5 }
+
+    Assert-Equal @('started 0', 'whea 0', 'finished 0') $results
+    Assert-Output 'the APIC ID from the WHEA message does not match the tested core!'
+}
+
+Test-Case 'a WHEA error that does not come from a core is only a warning' {
+    $results = Start-CoreRunner -cores 0 -fixedRuntime -runtime 60 -whea @{ 21 = -1 }
+
+    Assert-Equal @('started 0', 'whea 0', 'finished 0') $results
+    Assert-Output 'WHEA EVENT ID:  17'
+}
+
+Test-Case 'a WHEA error is only reported once, and not for the next core' {
+    $results = Start-CoreRunner -cores 0, 1 -fixedRuntime -runtime 60 -whea @{ -5 = 0; 21 = 5; 41 = 5 }
+
+    Assert-Equal @('started 0', 'whea 0', 'whea 0', 'finished 0', 'started 1', 'finished 1') $results
+    Assert-Equal 2 $coresWithWheaErrorsCounter[0]
+    Assert-Equal 0 $coresWithWheaErrorsCounter[1]
+}
+
 
 Complete-Tests

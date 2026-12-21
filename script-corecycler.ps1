@@ -9566,7 +9566,14 @@ function Test-StressTestProgrammIsRunning {
     # Only treat this as a true error if the treatWheaWarningAsError setting was set
     if (!$stressTestError) {
         if ($settings.General.lookForWheaErrors -gt 0) {
-            $lastWheaError = Compare-WheaErrorEntries $coreStartDate
+            $newWheaErrors = @(Compare-WheaErrorEntries $coreStartDate)
+
+            # An error from the tested core takes precedence over the ones from other cores
+            $lastWheaError = $newWheaErrors | Where-Object { (Convert-WheaMessageToCoreId $_) -eq $actualCoreNumber } | Select-Object -First 1
+
+            if (!$lastWheaError) {
+                $lastWheaError = $newWheaErrors | Select-Object -First 1
+            }
 
             if ($lastWheaError) {
                 $timestamp = Get-Date -Format HH:mm:ss
@@ -9583,6 +9590,10 @@ function Test-StressTestProgrammIsRunning {
 
                 Write-DebugText('The core extracted APIC ID from the WHEA message: ' + $apicIdFromWheaMessage)
                 Write-DebugText('The core extracted from the WHEA message:         ' + $coreFromWheaMessage)
+
+                if ($newWheaErrors.Count -gt 1) {
+                    Write-ColorText('WARNING: There are ' + $newWheaErrors.Count + ' new WHEA errors, only showing the most relevant one') Magenta
+                }
 
 
                 # Depending on the settings, this is either a warning or an error
@@ -9648,7 +9659,7 @@ function Test-StressTestProgrammIsRunning {
                 $Script:numCoresWithWheaError = $coresWithWheaError.Count
 
                 # Count the number of errors per core
-                $Script:coresWithWheaErrorsCounter[$actualCoreNumber]++
+                $Script:coresWithWheaErrorsCounter[$actualCoreNumber] += $newWheaErrors.Count
             }
         }
     }
@@ -11444,10 +11455,16 @@ function Write-AppEventLog {
 <#
 .DESCRIPTION
     Get the last WHEA error, if any
+.PARAMETER maxEvents
+    [Int] (optional) The maximum number of errors to get, the most recent one comes first
 .OUTPUTS
-    [Object] The last WHEA error object, or a default object
+    [Object] The last WHEA error object(s), or a default object
 #>
 function Get-LastWheaError {
+    param(
+        [Parameter(Mandatory=$false)] [Int] $maxEvents = 1
+    )
+
     $defaultWheaObj = @{
         'TimeCreated' = -1
         'RecordId'    = -1
@@ -11460,7 +11477,7 @@ function Get-LastWheaError {
     }
 
     # TODO: Maybe use the coreStartTime filter here, to get only new entries since the core start time?
-    $lastWheaError = Get-WinEvent -FilterHashtable $filterHashTable -MaxEvents 1 -ErrorAction Ignore
+    $lastWheaError = Get-WinEvent -FilterHashtable $filterHashTable -MaxEvents $maxEvents -ErrorAction Ignore
 
     if ($lastWheaError) {
         return $lastWheaError
@@ -11473,11 +11490,11 @@ function Get-LastWheaError {
 
 <#
 .DESCRIPTION
-    Compare two WHEA errors, if they are the same or if there's a new one
+    Check if there are new WHEA errors since the last check
 .PARAMETER coreStartDate
     [DateTime] The start time of the most recent core test
 .OUTPUTS
-    Writes text if thers a new one since our last test
+    [Object[]] The new WHEA errors that have occurred since the core test has started, the most recent one first
 #>
 function Compare-WheaErrorEntries {
     param(
@@ -11500,15 +11517,33 @@ function Compare-WheaErrorEntries {
 
     Write-VerboseText('           New WHEA error found!')
 
-    # Store this new error
-    if ($lastWheaError.RecordId -ne $storedWheaError.RecordId) {
-        $Script:storedWheaError = $lastWheaError
-    }
+    # There can be more than one new error since the last check, and the most recent one isn't necessarily from the tested core
+    # So get all of them that have occurred after the current core test has started
+    $wheaErrors = @($lastWheaError)
 
-    # Check if we have a new WHEA error that has occurred after the current core test has started
-    if ($lastWheaError.TimeCreated -gt 0 -and $lastWheaError.TimeCreated -gt $coreStartDate) {
-        return $lastWheaError
-    }
+    do {
+        $numWheaErrors = $wheaErrors.Count
+        $newWheaErrors = @()
+
+        foreach ($wheaError in $wheaErrors) {
+            # Stop at the one we already know. The default object without any errors has a negative time
+            if ($wheaError.RecordId -eq $storedWheaError.RecordId -or $wheaError.TimeCreated -le 0 -or $wheaError.TimeCreated -le $coreStartDate) {
+                break
+            }
+
+            $newWheaErrors += $wheaError
+        }
+
+        # If all of them are new, there may be even more
+        if ($newWheaErrors.Count -eq $numWheaErrors) {
+            $wheaErrors = @(Get-LastWheaError ($numWheaErrors * 100))
+        }
+    } while ($wheaErrors.Count -gt $numWheaErrors)
+
+    # Store the most recent error, another one may have been added since the first check
+    $Script:storedWheaError = $(if ($newWheaErrors.Count -gt 0) { $newWheaErrors[0] } else { $lastWheaError })
+
+    return $newWheaErrors
 }
 
 
@@ -11629,6 +11664,15 @@ function Convert-WheaMessageToCoreId {
 
     # The apicId represents the logical core, i.e. the virtual CPU
     $apicId = Convert-WheaMessageToApicId $wheaErrorEntry
+
+    # Some WHEA entries don't contain a processor reference at all (e.g. a corrected memory error), for those the
+    # APIC ID cannot be determined and neither can the core
+    # Note that a hash table lookup with a key that doesn't exist returns $null, which would be cast to core 0 here,
+    # so we need to check this explicitly
+    if ($apicId -lt 0 -or !$coresInfo['apicIdToCore'].ContainsKey($apicId)) {
+        Write-DebugText('The APIC ID ' + $apicId + ' could not be resolved to a core')
+        return -1
+    }
 
     # Convert this to a physical core
     $coreId = [Int] $coresInfo['apicIdToCore'][$apicId]
@@ -14451,34 +14495,11 @@ try {
                         }
 
 
-                        # Continue to the next core if the flag was set
+                        # We will continue to the next core if the following error check doesn't find a problem
                         if ($proceedToNextCore) {
                             Write-DebugText('proceedToNextCore is set!')
-
-                            # Get the runtime for this core test
-                            $endDateThisCore  = Get-Date
-                            $differenceCore   = New-TimeSpan -Start $startDateThisCore -End $endDateThisCore
-                            $runtimeArrayCore = @()
-
-                            if ($differenceCore.Days -gt 0) {
-                                $runtimeArrayCore += ($differenceCore.Days.ToString() + 'd')
-                            }
-
-                            $runtimeArrayCore += ($differenceCore.Hours.ToString().PadLeft(2, '0') + 'h')
-                            $runtimeArrayCore += ($differenceCore.Minutes.ToString().PadLeft(2, '0') + 'm')
-                            $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
-                            $runTimeStringCore = $runtimeArrayCore -Join ' '
-
                             Write-VerboseText('')
                             Write-VerboseText('           The number of unique FFT sizes matches the number of FFT sizes for the preset!')
-                            Write-Text('           Test completed in ' + $runTimeStringCore)
-                            Write-Text('           All FFT sizes have been tested for this core, proceeding to the next one')
-
-                            if ($canUseWindowsEventLog) {
-                                Write-AppEventLog -type 'core_finished' -infoString1 $coreString -infoString2 ('Test completed in ' + $runTimeStringCore)
-                            }
-
-                            continue LoopCoreRunner
                         }
 
                         Write-DebugText('')
@@ -14685,33 +14706,10 @@ try {
                         }
 
 
-                        # Continue to the next core if the flag was set
+                        # We will continue to the next core if the following error check doesn't find a problem
                         if ($proceedToNextCore) {
-                            # Get the runtime for this core test
-                            $endDateThisCore  = Get-Date
-                            $differenceCore   = New-TimeSpan -Start $startDateThisCore -End $endDateThisCore
-                            $runtimeArrayCore = @()
-
-                            if ($differenceCore.Days -gt 0) {
-                                $runtimeArrayCore += ($differenceCore.Days.ToString() + 'd')
-                            }
-
-                            $runtimeArrayCore += ($differenceCore.Hours.ToString().PadLeft(2, '0') + 'h')
-                            $runtimeArrayCore += ($differenceCore.Minutes.ToString().PadLeft(2, '0') + 'm')
-                            $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
-                            $runTimeStringCore = $runtimeArrayCore -Join ' '
-
-
                             Write-VerboseText('')
                             Write-VerboseText('           The number of unique test names matches the number of the selected test names!')
-                            Write-Text('           Test completed in ' + $runTimeStringCore)
-                            Write-Text('           All tests have been run for this core, proceeding to the next one')
-
-                            if ($canUseWindowsEventLog) {
-                                Write-AppEventLog -type 'core_finished' -infoString1 $coreString -infoString2 ('Test completed in ' + $runTimeStringCore)
-                            }
-
-                            continue LoopCoreRunner
                         }
 
                         Write-DebugText('')
@@ -14746,13 +14744,21 @@ try {
                     # Continue to the next core
                     continue LoopCoreRunner
                 }   # End: catch
+
+
+                # The automatic runtime ends once everything has been tested without an error
+                if ($proceedToNextCore) {
+                    break
+                }
             }   # End: for ($checkNumber = 1; $checkNumber -le $cpuCheckIterations; $checkNumber++)
 
 
 
 
             # Wait for the remaining runtime
-            Start-Sleep -Seconds $runtimeRemaining
+            if (!$proceedToNextCore) {
+                Start-Sleep -Seconds $runtimeRemaining
+            }
 
             # One last check
             try {
@@ -14803,6 +14809,10 @@ try {
             $runTimeStringCore = $runtimeArrayCore -Join ' '
 
             Write-Text('           Test completed in ' + $runTimeStringCore)
+
+            if ($proceedToNextCore) {
+                Write-Text('           All ' + $(if ($isPrime95) { 'FFT sizes have been tested' } else { 'tests have been run' }) + ' for this core, proceeding to the next one')
+            }
 
             if ($canUseWindowsEventLog) {
                 Write-AppEventLog -type 'core_finished' -infoString1 $coreString -infoString2 ('Test completed in ' + $runTimeStringCore)
