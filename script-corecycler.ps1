@@ -9946,7 +9946,9 @@ function Write-YCruncherStartDiagnostics {
     try {
         $startInfo                        = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName               = $wrapperPath
-        $startInfo.Arguments              = $command.Substring($markerIndex + $wrapperMarker.Length).Trim()
+        # The output must not be written to the log file of the stress test, where it would be read as the output of the
+        # next start. Without a file name the wrapper writes it to its own output instead, which is the one we read here
+        $startInfo.Arguments              = $command.Substring($markerIndex + $wrapperMarker.Length).Trim() -Replace '/dlllog:"[^"]*"', '/dlllog:""'
         $startInfo.UseShellExecute        = $false
         $startInfo.CreateNoWindow         = $true
         $startInfo.RedirectStandardOutput = $true
