@@ -3,7 +3,7 @@ param($Main, $Helper, $WorkDir)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Get-ScriptVariables $Main)
-. (Get-ScriptFunctions $Main 'Convert-SettingToNumber', 'Import-Settings', 'Import-UserSettings', 'Get-Settings')
+. (Get-ScriptFunctions $Main 'Convert-SettingToNumber', 'Convert-RuntimePerCoreSetting', 'Import-Settings', 'Import-UserSettings', 'Get-Settings')
 
 function Test-WhichYCruncherBinary { return '00-x86' }
 function Write-LogEntry {}
@@ -31,7 +31,7 @@ function Get-SettingsFromConfig {
     [System.IO.File]::WriteAllText($configUserPath, $content)
     Get-Settings
 
-    return $settings
+    return $Script:settings
 }
 
 
@@ -104,6 +104,21 @@ Test-Case 'an invalid number stops the script and keeps the file' {
     Assert-ConfigIsRejected "[AutomaticTestMode]`nenableAutomaticAdjustment = true" '"true" is not a valid number for the setting "enableAutomaticAdjustment"'
     Assert-ConfigIsRejected "[AutomaticTestMode]`nincrementBy = one" '"one" is not a valid number for the setting "incrementBy"'
     Assert-ConfigIsRejected "[Update]`nupdateCheckFrequency = daily" '"daily" is not a valid number for the setting "updateCheckFrequency"'
+}
+
+Test-Case 'the runtime per core can be set with hours, minutes and seconds' {
+    $runtimes = [ordered] @{ '360' = 360; '6m' = 360; '90s' = 90; '1.5h' = 5400; '1h4m' = 3840; '1h 30m' = 5400; '1H 1M 1S' = 3661; 'Auto' = 'auto' }
+
+    foreach ($runtime in $runtimes.GetEnumerator()) {
+        $settings = Get-SettingsFromConfig ("[General]`nruntimePerCore = " + $runtime.Name)
+        Assert-Equal ($runtime.Name + ' = ' + $runtime.Value) ($runtime.Name + ' = ' + $settings.General.runtimePerCore)
+    }
+}
+
+Test-Case 'an invalid runtime per core stops the script and does not result in a test of 0 seconds' {
+    foreach ($runtime in '10 minutes', '10 min', '6 m', '1 h', '1,5h', '90 seconds', '30m 1h', '6m 30', '0', '0m', '-5', 'ten') {
+        Assert-ConfigIsRejected ("[General]`nruntimePerCore = " + $runtime) ('"' + $runtime + '" is not a valid runtime')
+    }
 }
 
 Test-Case 'a corrupted file stops the script and is kept' {

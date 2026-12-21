@@ -4643,6 +4643,46 @@ function Convert-SettingToNumber {
 
 <#
 .DESCRIPTION
+    Convert the value of the runtimePerCore setting to seconds
+    A value that cannot be parsed must not end up as 0 seconds, because then each core would pass without having been tested
+.PARAMETER value
+    [String] The value from the config file
+.OUTPUTS
+    [Int] or [String] The runtime in seconds, or "auto"
+#>
+function Convert-RuntimePerCoreSetting {
+    param(
+        [Parameter(Mandatory=$true)] [String] $value
+    )
+
+    # It can be set to "auto"
+    if ($value -eq 'auto') {
+        return 'auto'
+    }
+
+    $seconds = 0
+
+    # Only a number, treat the value as seconds
+    if ($value -Match '^\d+$') {
+        $seconds = Convert-SettingToNumber 'runtimePerCore' $value
+    }
+
+    # Parse the hours, minutes, seconds
+    elseif ($value -Match '^((?<hours>\d+(\.\d+)?)h)?\s*((?<minutes>\d+(\.\d+)?)m)?\s*((?<seconds>\d+(\.\d+)?)s)?$') {
+        $seconds = [Int] ([Double] $Matches['hours'] * 60 * 60 + [Double] $Matches['minutes'] * 60 + [Double] $Matches['seconds'])
+    }
+
+    if ($seconds -lt 1) {
+        throw('"' + $value + '" is not a valid runtime for the setting "runtimePerCore". Valid examples: 360, 6m, 1h 30m, 1.5h, auto')
+    }
+
+    return $seconds
+}
+
+
+
+<#
+.DESCRIPTION
     Import the settings from a .ini file
 .PARAMETER filePathOrDefault
     [String] The path to the file to parse, or DEFAULT for the default settings
@@ -4874,24 +4914,7 @@ function Import-Settings {
 
                 # For runtimePerCore, parse the string (seconds, minutes, hours)
                 if ($name -eq 'runtimePerCore') {
-                    $valueLower = $value.ToLowerInvariant()
-
-                    # It can be set to "auto"
-                    if ($valueLower -eq 'auto') {
-                        $thisSetting = 'auto'
-                    }
-
-                    # Parse the hours, minutes, seconds
-                    elseif ($valueLower.indexOf('h') -ge 0 -or $valueLower.indexOf('m') -ge 0 -or $valueLower.indexOf('s') -ge 0) {
-                        $null = $valueLower -Match '(?-i)((?<hours>\d+(\.\d+)*)h)*\s*((?<minutes>\d+(\.\d+)*)m)*\s*((?<seconds>\d+(\.\d+)*)s)*'
-                        $seconds = [Double] $Matches['hours'] * 60 * 60 + [Double] $Matches['minutes'] * 60 + [Double] $Matches['seconds']
-                        $thisSetting = [Int] $seconds
-                    }
-
-                    # Treat the value as seconds
-                    else {
-                        $thisSetting = Convert-SettingToNumber $name $value
-                    }
+                    $thisSetting = Convert-RuntimePerCoreSetting $value
                 }
 
 
