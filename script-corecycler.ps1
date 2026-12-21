@@ -95,6 +95,7 @@ $processCounterPathId          = $null
 $processCounterPathTime        = $null
 $currentlyTestedCore           = $null
 $coresWithError                = @()
+$coresWithIncompleteTest       = @()
 $coresWithErrorsCounter        = @{}
 $numCoresWithError             = 0
 $coresWithWheaError            = @()
@@ -113,7 +114,6 @@ $lastFilePosition              = 0
 $lineCounter                   = 0
 $newLogEntries                 = [System.Collections.ArrayList]::new()
 $allLogEntries                 = [System.Collections.ArrayList]::new()
-$allFFTLogEntries              = [System.Collections.ArrayList]::new()
 $allTestLogEntries             = [System.Collections.ArrayList]::new()
 $cpuTestMode                   = $null
 $coreTestOrderMode             = $null
@@ -2954,6 +2954,8 @@ function Show-FinalSummary {
         [Void] $testedCoresGroups.Add($testedCoresSorted[$startKey..$endKey])
     }
 
+    $coresWithIncompleteTestString = ($coresWithIncompleteTest | Group-Object | Sort-Object { [Int] $_.Name } | ForEach-Object { 'Core ' + $_.Name + ' (' + $_.Count + 'x)' }) -Join ', '
+
     # Only return the text, do not display it
     if ($ReturnText.IsPresent) {
         $testedCoresString = ($testedCoresGroups | ForEach-Object { $_ -Join ', ' }) -Join [Environment]::NewLine
@@ -3023,6 +3025,13 @@ function Show-FinalSummary {
         }
         else {
             $returnString += ('No core has thrown an error') + [Environment]::NewLine
+        }
+
+
+        # Display the cores with a test that wasn't completed
+        if ($coresWithIncompleteTest.Count -gt 0) {
+            $returnString += ('The test was not completed for:') + [Environment]::NewLine
+            $returnString += (' - ' + $coresWithIncompleteTestString) + [Environment]::NewLine
         }
 
 
@@ -3161,6 +3170,14 @@ function Show-FinalSummary {
     }
     else {
         Write-ColorText('No core has thrown an error') Cyan
+    }
+
+
+    # Display the cores with a test that wasn't completed
+    if ($coresWithIncompleteTest.Count -gt 0) {
+        Write-Text('')
+        Write-ColorText('WARNING: The test was not completed for:') Yellow
+        Write-ColorText(' - ' + $coresWithIncompleteTestString) Yellow
     }
 
 
@@ -13727,6 +13744,7 @@ try {
             $cpuNumbersArray                     = @()
             $allPassedFFTs                       = [System.Collections.ArrayList]::new()
             $uniquePassedFFTs                    = [System.Collections.ArrayList]::new()
+            $numPassesPerFFTSize                 = @{}
             $allPassedTests                      = [System.Collections.ArrayList]::new()
             $uniquePassedTests                   = [System.Collections.ArrayList]::new()
             $proceedToNextCore                   = $false
@@ -14240,10 +14258,6 @@ try {
                 # PRIME95
                 # If the runtime per core is set to auto and we're running Prime95
                 # We need to check if all the FFT sizes have been tested
-                #
-                # TODO:
-                # There seems to be a problem with two threads, the FFT sizes sometimes seem to drift apart too much
-                # and causes the test to never finish
                 if ($useAutomaticRuntimePerCore -and $isPrime95) {
                     :LoopCheckForAutomaticRuntime while ($true) {
                         $timestamp = Get-Date -Format HH:mm:ss
@@ -14351,54 +14365,16 @@ try {
 
                             # Two threads require a special treatment
                             # We're looking for a "pair" (i.e. two passes) of the same FFT sizes in the log
+                            # The threads can drift apart, so there may be any number of other FFT sizes between the two passes
                             # But only if we're running on a core that actually supports two threads
                             # Otherwise it's handled like one thread (see above)
                             elseif ($settings.General.numberOfThreads -gt 1) {
-                                $numLinesWithSameFFTSize = 1
+                                $numPassesPerFFTSize[$currentResultLineEntry.Line]++
 
-                                # Does this line also appear in the last line of the log?
-                                $curCheckIndex = $allFFTLogEntries.Count - 1
+                                Write-DebugText('           The number of passes for this FFT size on this core: ' + $numPassesPerFFTSize[$currentResultLineEntry.Line])
 
-                                Write-DebugText(' -> $allFFTLogEntries.Count: ' + $allFFTLogEntries.Count)
-                                Write-DebugText('           Looking for:  ' + $currentResultLineEntry.Line)
-
-                                # For newer Prime95 versions, the lines do not match anymore
-                                # Example:
-                                # Self-test 4K (thread 2 of 2) passed!
-                                # Self-test 4K (thread 1 of 2) passed!
-
-                                # Go backwards through the log
-                                # It may be that the FFT sizes do not immediately follow each other
-                                # Limit the search area to x rows
-                                $i = 0
-                                $maxRowsToCheck = 6
-
-                                while ($curCheckIndex -ge 0 -and $allFFTLogEntries[$curCheckIndex]) {
-                                    $linesMatch = $currentResultLineEntry.Line -eq $allFFTLogEntries[$curCheckIndex].Line
-
-                                    Write-DebugText('           Line ' + $curCheckIndex.ToString().PadLeft(6, ' ') + ':  ' + $allFFTLogEntries[$curCheckIndex].Line + '  -> Match: ' + $linesMatch)
-
-                                    if ($linesMatch) {
-                                        Write-DebugText('           Both lines match, increasing the numLinesWithSameFFTSize counter')
-                                        $numLinesWithSameFFTSize++
-                                        break
-                                    }
-
-
-                                    # Limit the search to x rows
-                                    if ($i -eq $maxRowsToCheck) {
-                                        Write-DebugText('           Matching line not found within ' + $maxRowsToCheck + ' rows, aborting')
-                                        break
-                                    }
-
-                                    $curCheckIndex--
-                                    $i++
-                                }
-
-                                Write-DebugText('           The number of lines with the same FFT size: ' + $numLinesWithSameFFTSize)
-
-                                # If the number of same lines is uneven, we found the beginning of a pair
-                                if ($numLinesWithSameFFTSize % 2 -ne 0) {
+                                # If the number of passes is uneven, we found the beginning of a pair
+                                if ($numPassesPerFFTSize[$currentResultLineEntry.Line] % 2 -ne 0) {
                                     # We're ignoring this line
                                     Write-DebugText('           Found the beginning of a pair')
                                     Write-DebugText('           - Ignoring this line')
@@ -14410,27 +14386,6 @@ try {
                                     Write-DebugText('           - Inserting this FFT size')
                                     $insert = $true
                                 }
-                            }
-
-
-                            $previousFFTLogEntry = $null
-                            $previousFFTLogEntryLineNumber = 0
-
-                            if ($allFFTLogEntries.Count -gt 1) {
-                                $previousFFTLogEntry = $allFFTLogEntries | Select-Object -Last 1
-                                $previousFFTLogEntryLineNumber = $previousFFTLogEntry.LineNumber
-                            }
-
-                            # Store the entry itself
-                            Write-DebugText('           Line number of this entry:         ' + $currentResultLineEntry.LineNumber)
-                            Write-DebugText('           Line number of the previous entry: ' + $previousFFTLogEntryLineNumber)
-
-                            if (
-                                $allFFTLogEntries.Count -eq 0 -or `
-                                ($allFFTLogEntries.Count -gt 0 -and $currentResultLineEntry.LineNumber -ne $previousFFTLogEntryLineNumber)`
-                            ) {
-                                Write-DebugText('           + Adding this line to the allFFTLogEntries array')
-                                [Void] $allFFTLogEntries.Add($currentResultLineEntry)
                             }
 
 
@@ -14807,6 +14762,15 @@ try {
             $runtimeArrayCore += ($differenceCore.Minutes.ToString().PadLeft(2, '0') + 'm')
             $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
             $runTimeStringCore = $runtimeArrayCore -Join ' '
+
+            # The automatic runtime has a time limit, but reaching it doesn't mean that this core has passed
+            if ($useAutomaticRuntimePerCore -and !$proceedToNextCore) {
+                Write-ColorText('           WARNING: The test was not completed in ' + $runTimeStringCore) Yellow
+                Write-ColorText('           Not all ' + $(if ($isPrime95) { 'FFT sizes have been tested' } else { 'tests have been run' }) + ' for this core, proceeding to the next one') Yellow
+
+                $Script:coresWithIncompleteTest += $actualCoreNumber
+                continue LoopCoreRunner
+            }
 
             Write-Text('           Test completed in ' + $runTimeStringCore)
 

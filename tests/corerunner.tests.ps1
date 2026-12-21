@@ -8,7 +8,7 @@ param($Main, $Helper, $WorkDir)
     'Convert-SettingToNumber', 'Convert-RuntimePerCoreSetting', 'Import-Settings'
     'Get-FormattedRuntimePerCoreString', 'Get-EstimatedYCruncherRuntimePerCore'
     'Get-NewLogfileEntries', 'Test-StressTestProgrammIsRunning', 'Add-ToErrorCollection'
-    'Resolve-StressTestProgrammIsRunningError', 'Test-AutomaticTestModeIncrease'
+    'Resolve-StressTestProgrammIsRunningError', 'Test-AutomaticTestModeIncrease', 'Show-FinalSummary'
     'Get-LastWheaError', 'Compare-WheaErrorEntries', 'Convert-WheaMessageToApicId', 'Convert-WheaMessageToCoreId'
 ))
 
@@ -23,6 +23,7 @@ $pendingLogLines       = [System.Collections.Queue]::new()
 $wheaEvents            = @()
 $coreResults           = [System.Collections.ArrayList]::new()
 $programIsRunning      = $true
+$eventLogSummary       = ''
 $stressTestLogFilePath = Join-Path $WorkDir 'stresstest.log'
 
 function Get-Date($format) {
@@ -153,6 +154,8 @@ function Start-CoreRunner {
     $isYCruncher                       = ($program -eq 'ycruncher')
     $isYCruncherWithLogging            = $isYCruncher
     $selectedStressTestProgram         = $program
+    $logFileName                       = 'corecycler.log'
+    $stressTestLogFileName             = 'stresstest.log'
     $fftSubarray                       = @($sizes | ForEach-Object { $_ * 1024 })
     $scriptStartDate                   = $now
     $iteration                         = 1
@@ -173,6 +176,7 @@ function Start-CoreRunner {
     $Script:coresWithWheaErrorsCounter = @{}
     $Script:coresWithErrorsCounter     = @{}
     $Script:coresWithError             = @()
+    $Script:coresWithIncompleteTest    = @()
     $Script:previousFileSize           = 0
     $Script:lastFilePosition           = 0
     $Script:lineCounter                = 0
@@ -189,6 +193,10 @@ function Start-CoreRunner {
     $Script:storedWheaError = Get-LastWheaError
 
     $null = . $coreRunner
+
+    # The summary for the terminal and the one for the Windows Event Log
+    Show-FinalSummary
+    $Script:eventLogSummary = Show-FinalSummary -ReturnText
 
     return $coreResults.ToArray()
 }
@@ -216,6 +224,56 @@ Test-Case 'the automatic runtime ends when all FFT sizes have passed' {
 
     Assert-Equal @('started 0', 'finished 0', 'started 1', 'finished 1') $results
     Assert-Output 'All FFT sizes have been tested for this core, proceeding to the next one'
+}
+
+Test-Case 'the automatic runtime also ends when the two threads of Prime95 test the FFT sizes in a different order' {
+    $sizes = @(1..20 | ForEach-Object { $_ * 4 })
+    $log   = @{}
+
+    # Both threads need 30 seconds per FFT size, so each of them has tested all sizes after 600 seconds
+    for ($i = 0; $i -lt 40; $i++) {
+        $log[30 * ($i + 1)] = @(
+            'Self-test ' + $sizes[$i % 20] + 'K (thread 1 of 2) passed!'
+            'Self-test ' + $sizes[19 - $i % 20] + 'K (thread 2 of 2) passed!'
+        )
+    }
+
+    $startDate = $now
+    $results   = Start-CoreRunner -program 'prime95' -threads 2 -cores 0, 1 -sizes $sizes -runtime 3600 -log $log
+
+    Assert-Equal @('started 0', 'finished 0', 'started 1', 'finished 1') $results
+    Assert-Equal 20 ([Math]::Floor(($now - $startDate).TotalMinutes))
+}
+
+Test-Case 'both threads of Prime95 have to pass on the same core' {
+    $startDate = $now
+    $results   = Start-CoreRunner -program 'prime95' -threads 2 -cores 0, 1 -log @{
+         60 = 'Self-test 4K passed!', 'Self-test 4K passed!'
+        120 = 'Self-test 8K passed!', 'Self-test 8K passed!', 'Self-test 4K passed!'    # One thread is already ahead
+        180 = 'Self-test 4K passed!'
+        240 = 'Self-test 8K passed!', 'Self-test 8K passed!'
+        300 = 'Self-test 4K passed!'
+    }
+
+    Assert-Equal @('started 0', 'finished 0', 'started 1', 'finished 1') $results
+    Assert-Equal 5 ([Math]::Floor(($now - $startDate).TotalMinutes))
+}
+
+Test-Case 'reaching the time limit of the automatic runtime does not complete the test' {
+    $results = Start-CoreRunner -cores 1, 0 -runtime 90 -log @{ 60 = 'Running N63: Passed' }
+
+    Assert-Equal @('started 1', 'started 0') $results
+    Assert-Output 'WARNING: The test was not completed in 00h 01m'
+    Assert-Output 'Not all tests have been run for this core'
+
+    $results = Start-CoreRunner -program 'prime95' -cores 1, 0 -runtime 90 -log @{ 60 = 'Self-test 4K passed!' }
+
+    Assert-Equal @('started 1', 'started 0') $results
+    Assert-Output 'Not all FFT sizes have been tested for this core'
+
+    # Nobody sees the warnings after a long run, so this needs to be in the summary
+    Assert-Output ('WARNING: The test was not completed for:' + [Environment]::NewLine + ' - Core 0 (1x), Core 1 (1x)')
+    Assert-Equal $true ($eventLogSummary -Match 'The test was not completed for:\s+- Core 0 \(1x\), Core 1 \(1x\)')
 }
 
 Test-Case 'y-cruncher keeps on running after an error' {
