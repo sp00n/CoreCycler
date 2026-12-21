@@ -120,6 +120,7 @@ $coreTestOrderMode             = $null
 $coreTestOrderCustom           = [System.Collections.ArrayList]::new()
 $scriptExit                    = $false
 $fatalError                    = $false
+$isCleaningUp                  = $false
 $exitCode                      = 0
 $previousFileSize              = $null
 $previousPassedFFTSize         = $null
@@ -2139,7 +2140,8 @@ function Write-LogEntry {
 
 
     for ($numTry = 1; $numTry -le 3; $numTry++ ) {
-        $Error.Clear()
+        # Don't use the global $Error here, it may contain the error that is about to be logged
+        $logError = $null
 
         try {
             # The second parameter defines if to append ($true) or overwrite ($false)
@@ -2155,10 +2157,11 @@ function Write-LogEntry {
             $stream.Close()
         }
         catch {
+            $logError = $_
             Write-DebugText('Couldn''t write log file on try ' + $numTry) -NoLogEntry
         }
 
-        if (!$Error) {
+        if (!$logError) {
             break
         }
 
@@ -2168,17 +2171,26 @@ function Write-LogEntry {
 
     # There was an error while trying to write to the log file
     # Maybe some other process has locked the file
-    if ($Error) {
+    if ($logError) {
         Write-ColorText('FATAL ERROR: Could not write the log file, aborting!') -foregroundColor Red -NoLogEntry
-        Write-ColorText('     Reason: ' + $Error.Exception.Message) -foregroundColor Red -NoLogEntry
+        Write-ColorText('     Reason: ' + $logError.Exception.Message) -foregroundColor Red -NoLogEntry
 
-        if ($Error.FullyQualifiedErrorId -eq 'IOException') {
+        if ($logError.FullyQualifiedErrorId -eq 'IOException') {
             Write-Text('') -NoLogEntry
             Write-ColorText('Another process may have locked the file, trying to get the locking process') -foregroundColor Yellow -NoLogEntry
 
             $lockingProcesses = Get-FileLock -Path $logFileFullPath
 
             Write-ColorText($lockingProcesses | Out-String) -foregroundColor Yellow -NoLogEntry
+        }
+
+        # The finally block of the script still needs to run, so don't try to write to the log file anymore
+        # Otherwise the next log entry would immediately exit again, before anything has been cleaned up
+        $Script:canUseLogFile = $false
+
+        # We're already in the finally block, so complete it
+        if ($isCleaningUp) {
+            return
         }
 
         # Exit-WithFatalError
@@ -14956,6 +14968,8 @@ catch {
 # Although probably no output is generated for it anymore
 # Maybe the user wants to check the stress test program output after terminating the script
 finally {
+    $isCleaningUp = $true
+
     Write-DebugText('')
     Write-DebugText('┌─────────────────────────┐')
     Write-DebugText('│    THE FINALLY BLOCK    │')
