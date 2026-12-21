@@ -173,6 +173,9 @@ $defaultVoltageIncrementValues           = @{ 'AMD' = 1; 'INTEL' = 5 }
 $voltageStartingValues                   = @()
 $voltageCurrentValues                    = @()
 $appliedCurveOptimizerValues             = @()
+$voltageValuesBeforeTest                 = @()
+$cacheVoltageOffsetBeforeTest            = 0
+$voltageValuesModified                   = $false
 $coresWithIncreasedVoltageValue          = [System.Collections.ArrayList]::new()
 $coresWithErrorAndMaxVoltageValue        = [System.Collections.ArrayList]::new()
 $numCoresWithIncreasedVoltageValue       = 0
@@ -735,8 +738,9 @@ memory = 2GB
 # Also note that enabling this setting will require the script to be run with administrator privileges
 # And lastly, enabling it will set "skipCoreOnError" to 0 and "stopOnError" to 0 as long as the limit has not been reached
 #
-# IMPORTANT: The automatically adjusted Curve Optimizer / voltage offset values are NOT permanent, so after a regular reboot they
-#            will not be applied anymore
+# IMPORTANT: The automatically adjusted Curve Optimizer / voltage offset values are NOT permanent
+#            When the script ends, each core is set back to the value it had before the test, or to the last value of the test if
+#            that one is higher (and therefore more stable). After a regular reboot, the values from the BIOS will be applied again
 #            If you want to permanently set these values, you will need to set them in the BIOS, or use a startup script to
 #            set them on every Windows start (see the .txt files for ryzen-smu-cli resp. IntelVoltageControl in the /tools
 #            directory for an explanation of the various settings)
@@ -766,7 +770,7 @@ enableAutomaticAdjustment = 0
 # IMPORTANT: Use a negative sign if you want negative CO values / a negative voltage offset, not providing a negative sign will
 #            instead apply a positive CO / voltage offset!
 # IMPORTANT: The automatically adjusted Curve Optimizer / voltage offset values are TEMPORARY, so after a regular reboot they
-#            will not be applied anymore
+#            will not be applied anymore. See "enableAutomaticAdjustment" above for what happens when the script ends
 #            If you want to permanently set these values, you will need to set them in the BIOS, or use a startup script to
 #            set them on every Windows start (see the text files in the /tools directory for an explanation of the various settings)
 #
@@ -2509,6 +2513,9 @@ function Exit-WithFatalError {
 
     # Remove the .automode file if it exists
     Remove-AutoModeFile
+
+    # Don't wait for the user with potentially unstable values
+    Restore-SafeVoltageValues
 
 
     # If we have output stored in the log buffer, write it now
@@ -5531,16 +5538,19 @@ function Initialize-AutomaticTestMode {
     }
 
 
-    # An empty value or "default" should use the currently assigned voltage values, so get them
+    # Get the currently applied voltage values, so that they can be restored when the script ends
+    if ($isIntelProcessor) {
+        $Script:voltageValuesBeforeTest      = @(Get-IntelVoltageOffset)
+        $Script:cacheVoltageOffsetBeforeTest = @(Get-IntelVoltageOffset 2)[0]
+    }
+    else {
+        $Script:voltageValuesBeforeTest = @(Get-CurveOptimizerValues)
+    }
+
+
+    # An empty value or "default" should use the currently assigned voltage values
     if ($voltageStartValuesArray.Count -eq 0 -or $voltageStartValuesArray[0].ToString().ToLowerInvariant() -eq 'default' -or $voltageStartValuesArray[0].ToString().ToLowerInvariant() -eq 'currentvalues') {
-        if ($isIntelProcessor) {
-            # Get the currently applied Intel voltage offset values
-            $voltageStartValuesArray = Get-IntelVoltageOffset
-        }
-        else {
-            # Get the currently applied Curve Optimizer values
-            $voltageStartValuesArray = Get-CurveOptimizerValues
-        }
+        $voltageStartValuesArray = $voltageValuesBeforeTest
     }
 
 
@@ -5788,12 +5798,17 @@ function Get-CurveOptimizerValues {
 <#
 .DESCRIPTION
     Set the new Curve Optimizer values
-.PARAMETER
-    [Void]
+.PARAMETER values
+    [Int[]] (optional) If provided, exactly these values will be set, instead of the current ones from the test
 .OUTPUTS
     [Void]
 #>
 function Set-CurveOptimizerValues {
+    param(
+        [Parameter(Mandatory=$false)] [Int[]] $values
+    )
+
+
     <#
     .DESCRIPTION
         Error handler function for the for loop
@@ -5827,8 +5842,12 @@ function Set-CurveOptimizerValues {
         }
 
 
+        if ($null -ne $values) {
+            $voltageValuesToUse = $values
+        }
+
         # If we only want to set the currently tested core, set the others to max($voltageValueForNotTestedCores, currentvalue)
-        if ($setVoltageOnlyForTestedCore) {
+        elseif ($setVoltageOnlyForTestedCore) {
             Write-DebugText('The flag to only set the voltage for the currently tested core is enabled')
             Write-DebugText('Currently tested core: ' + $Script:currentlyTestedCore)
             Write-DebugText('The original values:')
@@ -5992,12 +6011,16 @@ function Test-CurveOptimizerValuesApplied {
 <#
 .DESCRIPTION
     Get the currently applied Intel voltage offset
-.PARAMETER
-    [Void]
+.PARAMETER plane
+    [Int] (optional) 0 for the CPU core voltage, which is the default, or 2 for the CPU cache voltage
 .OUTPUTS
     [Int] The voltage offset
 #>
 function Get-IntelVoltageOffset {
+    param(
+        [Parameter(Mandatory=$false)] [Int] $plane = 0
+    )
+
     try {
         Write-DebugText('Trying to query for the Intel voltage offset values')
 
@@ -6055,14 +6078,13 @@ function Get-IntelVoltageOffset {
 
 
         # Try to parse the the voltage offset values
-        # We're only interested in the "Plane 0", which is the CPU core voltage
-        $coreVoltage = ($stdOut -Split '\r?\n') | Where-Object { $_ -Match 'Plane 0: (\-?\d+\.?\d*)' } | ForEach-Object { [Int][Math]::Round($Matches[1]) }
+        $voltageOffset = ($stdOut -Split '\r?\n') | Where-Object { $_ -Match ('Plane ' + $plane + ': (\-?\d+\.?\d*)') } | ForEach-Object { [Int][Math]::Round($Matches[1]) }
 
-        Write-DebugText('The queried and parsed Intel voltage offset value:')
-        Write-DebugText($coreVoltage)
+        Write-DebugText('The queried and parsed Intel voltage offset value for plane ' + $plane + ':')
+        Write-DebugText($voltageOffset)
 
         # Create an array for each core, maybe in the future we can set the voltage offset individually
-        return @($coreVoltage) * $numPhysCores
+        return @($voltageOffset) * $numPhysCores
     }
     catch {
         throw('Could not get the current Intel voltage offset value!' + [Environment]::NewLine + 'Reason: ' + $_)
@@ -6074,19 +6096,26 @@ function Get-IntelVoltageOffset {
 <#
 .DESCRIPTION
     Set the new Intel voltage offset value
-.PARAMETER
-    [Void]
+.PARAMETER value
+    [Int] (optional) The value to set, the default is the current one from the test
+.PARAMETER cacheValue
+    [Int] (optional) The value to set for the CPU cache, the default is the same value as for the CPU core
 .OUTPUTS
     [Void]
 #>
 function Set-IntelVoltageOffset {
+    param(
+        [Parameter(Mandatory=$false)] [Int] $value = $voltageCurrentValues[0],
+        [Parameter(Mandatory=$false)] [Int] $cacheValue = $value
+    )
+
     try {
         Write-DebugText('Trying to set the Intel voltage offset value:')
 
         # 0 = Core voltage offset
         # 2 = CPU Cache voltage offset
-        # Both values need to be set and need to be the same value
-        $argumentString = 'set --allow-overvolt --commit 0 ' + $voltageCurrentValues[0] + ' 2 ' + $voltageCurrentValues[0]
+        # Both values need to be set and need to be the same value for the test
+        $argumentString = 'set --allow-overvolt --commit 0 ' + $value + ' 2 ' + $cacheValue
 
         Write-VerboseText($argumentString)
 
@@ -6166,12 +6195,60 @@ function Set-IntelVoltageOffset {
     Sets the new Curve Optimizer / voltage offset values
 #>
 function Set-NewVoltageValues {
+    # We need to restore the values when the script ends, even if only some of them can be set now
+    $Script:voltageValuesModified = $true
+
     if ($useCurveOptimizer) {
         Set-CurveOptimizerValues
     }
     elseif ($useIntelVoltageAdjustment) {
         Set-IntelVoltageOffset
     }
+}
+
+
+
+<#
+.DESCRIPTION
+    Set the Curve Optimizer / voltage offset values back to the ones from before the test
+    If the current value is higher, keep it. The old one has either caused an error, or we don't know if it is stable
+    This is called while the script is ending, so it must not throw an error
+.OUTPUTS
+    [Void]
+#>
+function Restore-SafeVoltageValues {
+    # We haven't changed anything, or the values have already been restored
+    if (!$voltageValuesModified) {
+        return
+    }
+
+    $modeDescription = $(if ($useCurveOptimizer) { 'Curve Optimizer' } else { 'voltage offset' })
+
+    try {
+        $safeValues = @(for ($i = 0; $i -lt $voltageCurrentValues.Count; $i++) {
+            [Math]::Max([Int] $voltageValuesBeforeTest[$i], [Int] $voltageCurrentValues[$i])
+        })
+
+        if ($useCurveOptimizer) {
+            Set-CurveOptimizerValues $safeValues
+        }
+
+        # The CPU cache may have had a different voltage offset than the CPU core
+        else {
+            $safeValues = @($safeValues[0], [Math]::Max([Int] $cacheVoltageOffsetBeforeTest, [Int] $voltageCurrentValues[0]))
+            Set-IntelVoltageOffset $safeValues[0] $safeValues[1]
+        }
+
+        Write-ColorText('The ' + $modeDescription + ' values have been set back to: ' + ($safeValues -Join ', ')) Cyan
+    }
+    catch {
+        Write-ColorText('WARNING: Could not set the ' + $modeDescription + ' values back to the ones from before the test!') Yellow
+        Write-ColorText('The current values may be unstable, so please restart your computer.') Yellow
+        Write-ColorText($_) Yellow
+    }
+
+    # Not before this point, the script could still have exited, e.g. because of an error with the log file
+    $Script:voltageValuesModified = $false
 }
 
 
@@ -13434,7 +13511,8 @@ try {
         Write-Text('')
         Write-ColorText('┌─' + '────────────────────────────────────────────────────────────────────────────' + '─┐') Yellow DarkMagenta
         Write-ColorText('│ ' + 'Please note that the Curve Optimizer / voltage adjustments made here are not'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
-        Write-ColorText('│ ' + 'permanent and will be reverted once you restart the computer.'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
+        Write-ColorText('│ ' + 'permanent. When the script ends, each core gets its previous value again, or'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
+        Write-ColorText('│ ' + 'keeps the value of the test if that is higher. A restart reverts everything.'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
         Write-ColorText('│ ' + 'So once you''ve found your final settings, you should add them to your BIOS.'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
         Write-ColorText('└─' + '────────────────────────────────────────────────────────────────────────────' + '─┘') Yellow DarkMagenta
         Write-Text('')
@@ -15028,6 +15106,9 @@ finally {
     # The script has ended (in one way or another), so we don't need the reboot startup task and file anymore
     Remove-AutoModeScheduledTask
     Remove-AutoModeFile
+
+    # The values of the test may be unstable, especially for the cores that haven't been tested yet
+    Restore-SafeVoltageValues
 
 
     # Don't do anything after a fatal error

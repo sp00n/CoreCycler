@@ -41,6 +41,7 @@ function Get-CleanedUpItems {
         # What needs to be cleaned up
         'function Remove-AutoModeScheduledTask { Add-Content -LiteralPath $cleanupFile "scheduled task" }'
         'function Remove-AutoModeFile { Add-Content -LiteralPath $cleanupFile "automode file" }'
+        'function Restore-SafeVoltageValues { Add-Content -LiteralPath $cleanupFile "voltage values" }'
 
         # The path of the log file is a directory, so nothing can be written
         '$cleanupFile                = $args[1]'
@@ -85,11 +86,11 @@ Test-Case 'adding a log entry keeps the information about the last error' {
 }
 
 Test-Case 'everything is cleaned up if the log file cannot be written during the test' {
-    Assert-Equal @('scheduled task', 'automode file') (Get-CleanedUpItems 'Write-Text "Testing..."')
+    Assert-Equal @('scheduled task', 'automode file', 'voltage values') (Get-CleanedUpItems 'Write-Text "Testing..."')
 }
 
 Test-Case 'everything is cleaned up if the log file cannot be written during the cleanup' {
-    Assert-Equal @('scheduled task', 'automode file') (Get-CleanedUpItems '')
+    Assert-Equal @('scheduled task', 'automode file', 'voltage values') (Get-CleanedUpItems '')
 }
 
 

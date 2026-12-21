@@ -20,6 +20,7 @@ function Test-CreateNewSystemRestorePoint {}
 function Add-AutoModeScheduledTask {}
 function Remove-AutoModeScheduledTask {}
 function Remove-AutoModeFile {}
+function Get-IntelVoltageOffset { return @(0, 0) }
 function Set-NewVoltageValues {}
 
 $areWeAdmin       = $true

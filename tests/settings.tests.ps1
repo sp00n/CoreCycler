@@ -11,7 +11,6 @@ function Write-LogEntry {}
 $scriptStartDateTime     = '2026-01-01_00-00-00'
 $isIntelProcessor        = $false
 $isHyperthreadingEnabled = $true
-$CoreFromAutoMode        = -1
 $configUserPath          = Join-Path $WorkDir 'config.ini'
 
 
