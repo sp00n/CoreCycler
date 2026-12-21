@@ -5889,6 +5889,8 @@ function Set-CurveOptimizerValues {
 
 
             if ($exitCode -ne 0) {
+                $msg = 'Program terminated unexpectedly. Exit Code: ' + $exitCode
+
                 if ($stdErr) {
                     $msg += [Environment]::NewLine + $stdErr
                 }
@@ -5897,8 +5899,7 @@ function Set-CurveOptimizerValues {
                     $msg += [Environment]::NewLine + $stdOut
                 }
 
-
-                Select-ErrorHandling ('Program terminated unexpectedly. Exit Code: ' + $exitCode)
+                Select-ErrorHandling $msg
             }
 
 
