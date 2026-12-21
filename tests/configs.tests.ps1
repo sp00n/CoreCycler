@@ -3,7 +3,7 @@ param($Main, $Helper, $WorkDir)
 
 . (Join-Path $PSScriptRoot 'common.ps1')
 . (Get-ScriptVariables $Main)
-. (Get-ScriptFunctions $Main 'Import-Settings', 'Export-DefaultSettings')
+. (Get-ScriptFunctions $Main 'Convert-SettingToNumber', 'Import-Settings', 'Export-DefaultSettings')
 
 $isIntelProcessor = $false
 $configsPath      = Join-Path (Split-Path -Parent $Main) 'configs'
@@ -35,6 +35,9 @@ foreach ($configFile in (Get-ChildItem -Path $configsPath -Filter '*.ini')) {
                 }
             }
         }
+
+        # No warnings
+        Assert-Equal '' ($terminalOutput -Join '')
     }
 }
 

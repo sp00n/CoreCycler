@@ -4612,6 +4612,37 @@ function Remove-AutoModeScheduledTask {
 
 <#
 .DESCRIPTION
+    Convert the value of a setting to a number
+    Unlike a regular cast, the error message includes which setting is wrong
+.PARAMETER name
+    [String] The name of the setting
+.PARAMETER value
+    [String] The value from the config file
+.PARAMETER type
+    [Type] (optional) The type of the number
+.OUTPUTS
+    [Int] or [Decimal] The number
+#>
+function Convert-SettingToNumber {
+    param(
+        [Parameter(Mandatory=$true)] [String] $name,
+        [Parameter(Mandatory=$true)][AllowEmptyString()] [String] $value,
+        [Parameter(Mandatory=$false)] [Type] $type = [Int]
+    )
+
+    $number = $value -as $type
+
+    if ($null -eq $number) {
+        throw('"' + $value + '" is not a valid number for the setting "' + $name + '"')
+    }
+
+    return $number
+}
+
+
+
+<#
+.DESCRIPTION
     Import the settings from a .ini file
 .PARAMETER filePathOrDefault
     [String] The path to the file to parse, or DEFAULT for the default settings
@@ -4684,23 +4715,29 @@ function Import-Settings {
 
     # This holds the parsed settings
     $ini = @{}
+    $section = $null
 
     #switch -Regex -File $filePathOrDefault {
     switch -Regex ($settingsArray) {
         # Comments start with: #
-        '^#' {
+        '^\s*#' {
             continue
         }
 
         # Sections are in brackets: []
-        '^\[(.+)\]$' {
+        '^\s*\[(.+)\]\s*$' {
             # Remove any spaces, double quotes and single quotes around the section name
             $section = $Matches[1].ToString().Trim(' ', '"', '''', [Char]0x09)
             $ini[$section] = @{}
         }
 
-        # Settings follow after: =
-        '^(.+)\s?=\s?(.*)$' {
+        # Settings follow after the first =, there may be another one in an inline comment
+        '^([^=]+)=(.*)$' {
+            # No [section] found, error
+            if ([String]::IsNullOrWhiteSpace($section)) {
+                throw('The setting "' + $Matches[1].Trim() + '" does not belong to a [section]. Maybe the file is still from an older version.')
+            }
+
             $setting = $null
             $name, $value = $Matches[1..2]
             $name  = $name.ToString().Trim(' ', '"', '''', [Char]0x09)
@@ -4719,7 +4756,7 @@ function Import-Settings {
                     # Split the string by comma or space and add each entry as an integer
                     $value -Split '\s*,\s*|\s+' | ForEach-Object {
                         if ($_.Length -gt 0) {
-                            $thisSetting += [Int] $_
+                            $thisSetting += Convert-SettingToNumber $name $_
                         }
                     }
 
@@ -4788,7 +4825,7 @@ function Import-Settings {
                 $possibleTests = $stressTestPrograms.ycruncher.availableTests
                 $selectedTests = @()
 
-                if ($ini['General']['stressTestProgram']) {
+                if ($ini['General'] -and $ini['General']['stressTestProgram']) {
                     if ($ini['General']['stressTestProgram'] -eq 'ycruncher_old') {
                         $possibleTests = $stressTestPrograms.ycruncher_old.availableTests
                     }
@@ -4824,7 +4861,7 @@ function Import-Settings {
                     $thisSetting = $defaultVoltageIncrementValues[$cpuType]
                 }
                 else {
-                    $thisSetting = [Int] $value
+                    $thisSetting = Convert-SettingToNumber $name $value
                 }
 
                 $setting = $thisSetting
@@ -4853,7 +4890,7 @@ function Import-Settings {
 
                     # Treat the value as seconds
                     else {
-                        $thisSetting = [Int] $value
+                        $thisSetting = Convert-SettingToNumber $name $value
                     }
                 }
 
@@ -4872,31 +4909,66 @@ function Import-Settings {
 
                 # Decimal values
                 elseif ($settingsWithDecimals -contains $name -and $value -and ![String]::IsNullOrWhiteSpace($value)) {
-                    $thisSetting = [Decimal] $value
+                    $thisSetting = Convert-SettingToNumber $name $value ([Decimal])
                 }
 
 
                 # Any not specially mentioned settings are integer values
                 elseif ($value -and ![String]::IsNullOrWhiteSpace($value)) {
-                    $thisSetting = [Int] $value
+                    $thisSetting = Convert-SettingToNumber $name $value
                 }
 
                 $setting = $thisSetting
             }
 
-            # No [section] found, error
-            if (!$section -or [String]::IsNullOrWhiteSpace($section)) {
-                Write-ColorText('FATAL ERROR: Invalid config file "' + $filePath + '" detected!') Red
-                Write-ColorText('Maybe your config file is still from an older version.') Red
-                Write-ColorText('Please delete your config.ini file and try again.') Red
-                Exit-WithFatalError
-            }
-
             $ini[$section][$name] = $setting
+        }
+
+        # Not a comment, a section or a setting, e.g. because the = is missing
+        default {
+            if ($_ -Match '\w') {
+                Write-ColorText('WARNING: Ignoring this line of the config file, because it is not a valid setting: ' + $_) Yellow
+            }
         }
     }
 
     return $ini
+}
+
+
+
+<#
+.DESCRIPTION
+    Import the settings from a config file of the user
+    If the file contains an invalid value, the script stops and leaves the file as it is
+    Continuing with the default settings instead would run a completely different test
+.PARAMETER filePath
+    [String] The path to the config file
+.OUTPUTS
+    [HashTable] A hashtable holding the settings
+#>
+function Import-UserSettings {
+    param(
+        [Parameter(Mandatory=$true)] [String] $filePath
+    )
+
+    try {
+        $userSettings = Import-Settings $filePath
+
+        # It may be corrupted if the computer immediately crashed when saving due to unstable settings
+        if ($userSettings.Count -lt 1) {
+            throw('It does not contain any settings, so it seems to be corrupted. Please delete it to start with the default settings.')
+        }
+
+        return $userSettings
+    }
+    catch {
+        $errorText  = 'There is a problem with the config file "' + $filePath + '":'
+        $errorText += [Environment]::NewLine + $_
+        $errorText += [Environment]::NewLine + 'The file has not been changed. Please correct it and start CoreCycler again.'
+
+        Exit-WithFatalError -text $errorText
+    }
 }
 
 
@@ -4942,73 +5014,26 @@ function Get-Settings {
 
 
     # Read the config.ini file
-    try {
-        $userSettings = Import-Settings $configUserPath
-    }
-
-    # Couldn't get the a valid content from the config.ini, create the file with the default values
-    catch {
-        Write-DebugText('Error when reading the user settings')
-        Write-ColorText('WARNING: config.ini corrupted, replacing with default values!') Yellow
-
-        if (!(Test-Path -LiteralPath $configDefaultPath -PathType Leaf)) {
-            Exit-WithFatalError -text 'Neither config.ini nor default.config.ini found!'
-        }
-
-        [System.IO.File]::WriteAllLines($configUserPath, $DEFAULT_SETTINGS_STRING)
-        $userSettings = Import-Settings $configUserPath
-    }
+    $userSettings = Import-UserSettings $configUserPath
 
 
     # Check if we should use a custom config file, and if the file exists
-    if ($userSettings['General']['useConfigFile'] -and $userSettings['General']['useConfigFile'].ToString().Trim(' ', '"', '''', [Char]0x09).Length -gt 0) {
+    if ($userSettings['General'] -and $userSettings['General']['useConfigFile'] -and $userSettings['General']['useConfigFile'].ToString().Trim(' ', '"', '''', [Char]0x09).Length -gt 0) {
         $customConfigPath = $PSScriptRoot + '\' + $userSettings['General']['useConfigFile']
 
         Write-Text('A custom config file was provided:')
         Write-Text($customConfigPath)
 
-        try {
-            if (Test-Path -LiteralPath $customConfigPath -PathType Leaf) {
-                # Overwrite the already parsed settings
-                $userSettings = Import-Settings $customConfigPath
+        if (Test-Path -LiteralPath $customConfigPath -PathType Leaf) {
+            # Overwrite the already parsed settings
+            $userSettings = Import-UserSettings $customConfigPath
 
-                # Store the path in the global variable
-                $Script:customConfigPath = $customConfigPath
-            }
-            else {
-                Write-Text('Couldn''t find the custom config file, using the values from the config.ini!')
-            }
+            # Store the path in the global variable
+            $Script:customConfigPath = $customConfigPath
         }
-
-        # The custom config file existed, but couldn't be parsed correctly
-        catch {
-            Write-ColorText('WARNING: "' + $customConfigPath + '" is corrupted!') Yellow
-            Write-ColorText('         Using the values from the config.ini instead') Yellow
-            Write-Text('')
-            Write-ColorText('Error: ' + $_) Yellow
+        else {
+            Write-Text('Couldn''t find the custom config file, using the values from the config.ini!')
         }
-    }
-
-
-    # Check if the config.ini contained valid setting
-    # It may be corrupted if the computer immediately crashed when saving due to unstable settings
-    try {
-        foreach ($entry in $userSettings.GetEnumerator()) {
-        }
-    }
-
-    # Couldn't get the a valid content from the config.ini, replace it with the default
-    catch {
-        Write-DebugText('Couldn''t get valid settings from config.ini')
-        Write-ColorText('WARNING: config.ini corrupted, replacing with default values!') Yellow
-        Write-ColorText($_) Yellow
-
-        if (!(Test-Path -LiteralPath $configDefaultPath -PathType Leaf)) {
-            Exit-WithFatalError -text 'Neither config.ini nor default.config.ini found!'
-        }
-
-        [System.IO.File]::WriteAllLines($configUserPath, $DEFAULT_SETTINGS_STRING)
-        $userSettings = Import-Settings $configUserPath
     }
 
 
@@ -5017,6 +5042,16 @@ function Get-Settings {
 
     foreach ($sectionEntry in $userSettings.GetEnumerator()) {
         foreach ($userSetting in $sectionEntry.Value.GetEnumerator()) {
+            if (!$settings[$sectionEntry.Name]) {
+                throw('Found an unexpected section in the config: [' + $sectionEntry.Name + ']')
+            }
+
+            # The default value of a misspelled setting is being used, so the user needs to know about it
+            if (!$settings[$sectionEntry.Name].ContainsKey($userSetting.Name)) {
+                Write-ColorText('WARNING: Ignoring the unknown setting "' + $userSetting.Name + '" in the [' + $sectionEntry.Name + '] section of the config file!') Yellow
+                continue
+            }
+
             # No empty values (except empty arrays)
             if (
                 ($null -ne $userSetting.Value -and ![String]::IsNullOrWhiteSpace($userSetting.Value)) -or
@@ -5025,10 +5060,6 @@ function Get-Settings {
                 # Allow both ycruncher and y-cruncher
                 if ($userSetting.Name -eq 'stressTestProgram' -and $userSetting.Value.ToLowerInvariant() -eq 'y-cruncher') {
                     $userSetting.Value = 'ycruncher'
-                }
-
-                if (!$settings[$sectionEntry.Name]) {
-                    throw('Found an unexpected section in the config: [' + $sectionEntry.Name + ']')
                 }
 
                 $settings[$sectionEntry.Name][$userSetting.Name] = $userSetting.Value
@@ -5085,6 +5116,16 @@ function Get-Settings {
     # "auto" means we let y-cruncher decide = y-cruncher.exe
     # Override the variables
     if ($isYCruncher -or $isYCruncherOld) {
+        # Only use the tests that are available for the selected version, and let the user know about the other ones
+        $availableTests   = $stressTestPrograms[$settings.General.stressTestProgram]['availableTests']
+        $unavailableTests = @($settings.yCruncher.tests_original -Split '[\s,"'']+' | Where-Object { $_ -and $availableTests -notcontains $_ })
+        $settings.yCruncher.tests = @($settings.yCruncher.tests | Where-Object { $availableTests -contains $_ })
+
+        if ($unavailableTests.Count -gt 0) {
+            Write-ColorText('WARNING: These tests are not available for ' + $stressTestPrograms[$settings.General.stressTestProgram]['displayName'] + ' and will not be run: ' + ($unavailableTests -Join ', ')) Yellow
+        }
+
+
         # Allow shortcuts for y-cruncher
         if (!($Script:stressTestPrograms[$settings.General.stressTestProgram]['testModes'] -contains $settings.mode)) {
             Write-VerboseText('The settings mode from the config.ini was not found: ' + $settings.mode)
