@@ -95,6 +95,7 @@ $processCounterPathId          = $null
 $processCounterPathTime        = $null
 $currentlyTestedCore           = $null
 $coresWithError                = @()
+$coresWithIncompleteTest       = @()
 $coresWithErrorsCounter        = @{}
 $numCoresWithError             = 0
 $coresWithWheaError            = @()
@@ -113,13 +114,13 @@ $lastFilePosition              = 0
 $lineCounter                   = 0
 $newLogEntries                 = [System.Collections.ArrayList]::new()
 $allLogEntries                 = [System.Collections.ArrayList]::new()
-$allFFTLogEntries              = [System.Collections.ArrayList]::new()
 $allTestLogEntries             = [System.Collections.ArrayList]::new()
 $cpuTestMode                   = $null
 $coreTestOrderMode             = $null
 $coreTestOrderCustom           = [System.Collections.ArrayList]::new()
 $scriptExit                    = $false
 $fatalError                    = $false
+$isCleaningUp                  = $false
 $exitCode                      = 0
 $previousFileSize              = $null
 $previousPassedFFTSize         = $null
@@ -171,6 +172,10 @@ $voltageValueForNotTestedCores           = 0
 $defaultVoltageIncrementValues           = @{ 'AMD' = 1; 'INTEL' = 5 }
 $voltageStartingValues                   = @()
 $voltageCurrentValues                    = @()
+$appliedCurveOptimizerValues             = @()
+$voltageValuesBeforeTest                 = @()
+$cacheVoltageOffsetBeforeTest            = 0
+$voltageValuesModified                   = $false
 $coresWithIncreasedVoltageValue          = [System.Collections.ArrayList]::new()
 $coresWithErrorAndMaxVoltageValue        = [System.Collections.ArrayList]::new()
 $numCoresWithIncreasedVoltageValue       = 0
@@ -733,8 +738,9 @@ memory = 2GB
 # Also note that enabling this setting will require the script to be run with administrator privileges
 # And lastly, enabling it will set "skipCoreOnError" to 0 and "stopOnError" to 0 as long as the limit has not been reached
 #
-# IMPORTANT: The automatically adjusted Curve Optimizer / voltage offset values are NOT permanent, so after a regular reboot they
-#            will not be applied anymore
+# IMPORTANT: The automatically adjusted Curve Optimizer / voltage offset values are NOT permanent
+#            When the script ends, each core is set back to the value it had before the test, or to the last value of the test if
+#            that one is higher (and therefore more stable). After a regular reboot, the values from the BIOS will be applied again
 #            If you want to permanently set these values, you will need to set them in the BIOS, or use a startup script to
 #            set them on every Windows start (see the .txt files for ryzen-smu-cli resp. IntelVoltageControl in the /tools
 #            directory for an explanation of the various settings)
@@ -764,7 +770,7 @@ enableAutomaticAdjustment = 0
 # IMPORTANT: Use a negative sign if you want negative CO values / a negative voltage offset, not providing a negative sign will
 #            instead apply a positive CO / voltage offset!
 # IMPORTANT: The automatically adjusted Curve Optimizer / voltage offset values are TEMPORARY, so after a regular reboot they
-#            will not be applied anymore
+#            will not be applied anymore. See "enableAutomaticAdjustment" above for what happens when the script ends
 #            If you want to permanently set these values, you will need to set them in the BIOS, or use a startup script to
 #            set them on every Windows start (see the text files in the /tools directory for an explanation of the various settings)
 #
@@ -2138,7 +2144,8 @@ function Write-LogEntry {
 
 
     for ($numTry = 1; $numTry -le 3; $numTry++ ) {
-        $Error.Clear()
+        # Don't use the global $Error here, it may contain the error that is about to be logged
+        $logError = $null
 
         try {
             # The second parameter defines if to append ($true) or overwrite ($false)
@@ -2154,10 +2161,11 @@ function Write-LogEntry {
             $stream.Close()
         }
         catch {
+            $logError = $_
             Write-DebugText('Couldn''t write log file on try ' + $numTry) -NoLogEntry
         }
 
-        if (!$Error) {
+        if (!$logError) {
             break
         }
 
@@ -2167,17 +2175,26 @@ function Write-LogEntry {
 
     # There was an error while trying to write to the log file
     # Maybe some other process has locked the file
-    if ($Error) {
+    if ($logError) {
         Write-ColorText('FATAL ERROR: Could not write the log file, aborting!') -foregroundColor Red -NoLogEntry
-        Write-ColorText('     Reason: ' + $Error.Exception.Message) -foregroundColor Red -NoLogEntry
+        Write-ColorText('     Reason: ' + $logError.Exception.Message) -foregroundColor Red -NoLogEntry
 
-        if ($Error.FullyQualifiedErrorId -eq 'IOException') {
+        if ($logError.FullyQualifiedErrorId -eq 'IOException') {
             Write-Text('') -NoLogEntry
             Write-ColorText('Another process may have locked the file, trying to get the locking process') -foregroundColor Yellow -NoLogEntry
 
             $lockingProcesses = Get-FileLock -Path $logFileFullPath
 
             Write-ColorText($lockingProcesses | Out-String) -foregroundColor Yellow -NoLogEntry
+        }
+
+        # The finally block of the script still needs to run, so don't try to write to the log file anymore
+        # Otherwise the next log entry would immediately exit again, before anything has been cleaned up
+        $Script:canUseLogFile = $false
+
+        # We're already in the finally block, so complete it
+        if ($isCleaningUp) {
+            return
         }
 
         # Exit-WithFatalError
@@ -2497,6 +2514,9 @@ function Exit-WithFatalError {
     # Remove the .automode file if it exists
     Remove-AutoModeFile
 
+    # Don't wait for the user with potentially unstable values
+    Restore-SafeVoltageValues
+
 
     # If we have output stored in the log buffer, write it now
     $Script:canUseLogFile = $true
@@ -2628,8 +2648,8 @@ function Test-IsVisualCInstalled {
 
 <#
 .DESCRIPTION
-    Check if the .NET 8 is installed
-    We specifically need .NET 8, only .NET 9 will not work
+    Check if .NET 8 or newer is installed
+    ryzen-smu-cli was built for .NET 8, but also runs with a newer version due to the "rollForward" entry in its .runtimeconfig.json
 .OUTPUTS
     [Bool]
 #>
@@ -2648,7 +2668,7 @@ function Test-IsDotNetInstalled {
     foreach ($versionString in $installedVersions) {
         $versionArr = $versionString -Split '\.'
 
-        if ($versionArr[0] -Match '^[\d\.]+$' -and [Int] $versionArr[0] -eq 8) {
+        if ($versionArr[0] -Match '^[\d\.]+$' -and [Int] $versionArr[0] -ge 8) {
             $found = $true
             break
         }
@@ -2954,6 +2974,8 @@ function Show-FinalSummary {
         [Void] $testedCoresGroups.Add($testedCoresSorted[$startKey..$endKey])
     }
 
+    $coresWithIncompleteTestString = ($coresWithIncompleteTest | Group-Object | Sort-Object { [Int] $_.Name } | ForEach-Object { 'Core ' + $_.Name + ' (' + $_.Count + 'x)' }) -Join ', '
+
     # Only return the text, do not display it
     if ($ReturnText.IsPresent) {
         $testedCoresString = ($testedCoresGroups | ForEach-Object { $_ -Join ', ' }) -Join [Environment]::NewLine
@@ -3023,6 +3045,13 @@ function Show-FinalSummary {
         }
         else {
             $returnString += ('No core has thrown an error') + [Environment]::NewLine
+        }
+
+
+        # Display the cores with a test that wasn't completed
+        if ($coresWithIncompleteTest.Count -gt 0) {
+            $returnString += ('The test was not completed for:') + [Environment]::NewLine
+            $returnString += (' - ' + $coresWithIncompleteTestString) + [Environment]::NewLine
         }
 
 
@@ -3161,6 +3190,14 @@ function Show-FinalSummary {
     }
     else {
         Write-ColorText('No core has thrown an error') Cyan
+    }
+
+
+    # Display the cores with a test that wasn't completed
+    if ($coresWithIncompleteTest.Count -gt 0) {
+        Write-Text('')
+        Write-ColorText('WARNING: The test was not completed for:') Yellow
+        Write-ColorText(' - ' + $coresWithIncompleteTestString) Yellow
     }
 
 
@@ -4612,6 +4649,77 @@ function Remove-AutoModeScheduledTask {
 
 <#
 .DESCRIPTION
+    Convert the value of a setting to a number
+    Unlike a regular cast, the error message includes which setting is wrong
+.PARAMETER name
+    [String] The name of the setting
+.PARAMETER value
+    [String] The value from the config file
+.PARAMETER type
+    [Type] (optional) The type of the number
+.OUTPUTS
+    [Int] or [Decimal] The number
+#>
+function Convert-SettingToNumber {
+    param(
+        [Parameter(Mandatory=$true)] [String] $name,
+        [Parameter(Mandatory=$true)][AllowEmptyString()] [String] $value,
+        [Parameter(Mandatory=$false)] [Type] $type = [Int]
+    )
+
+    $number = $value -as $type
+
+    if ($null -eq $number) {
+        throw('"' + $value + '" is not a valid number for the setting "' + $name + '"')
+    }
+
+    return $number
+}
+
+
+
+<#
+.DESCRIPTION
+    Convert the value of the runtimePerCore setting to seconds
+    A value that cannot be parsed must not end up as 0 seconds, because then each core would pass without having been tested
+.PARAMETER value
+    [String] The value from the config file
+.OUTPUTS
+    [Int] or [String] The runtime in seconds, or "auto"
+#>
+function Convert-RuntimePerCoreSetting {
+    param(
+        [Parameter(Mandatory=$true)] [String] $value
+    )
+
+    # It can be set to "auto"
+    if ($value -eq 'auto') {
+        return 'auto'
+    }
+
+    $seconds = 0
+
+    # Only a number, treat the value as seconds
+    if ($value -Match '^\d+$') {
+        $seconds = Convert-SettingToNumber 'runtimePerCore' $value
+    }
+
+    # Parse the hours, minutes, seconds
+    elseif ($value -Match '^((?<hours>\d+(\.\d+)?)h)?\s*((?<minutes>\d+(\.\d+)?)m)?\s*((?<seconds>\d+(\.\d+)?)s)?$') {
+        $seconds = [Int] ([Double] $Matches['hours'] * 60 * 60 + [Double] $Matches['minutes'] * 60 + [Double] $Matches['seconds'])
+    }
+
+    if ($seconds -lt 1) {
+        throw('"' + $value + '" is not a valid runtime for the setting "runtimePerCore". Valid examples: 360, 6m, 1h 30m, 1.5h, auto')
+    }
+
+    return $seconds
+}
+
+
+
+<#
+.DESCRIPTION
     Import the settings from a .ini file
 .PARAMETER filePathOrDefault
     [String] The path to the file to parse, or DEFAULT for the default settings
@@ -4684,23 +4792,29 @@ function Import-Settings {
 
     # This holds the parsed settings
     $ini = @{}
+    $section = $null
 
     #switch -Regex -File $filePathOrDefault {
     switch -Regex ($settingsArray) {
         # Comments start with: #
-        '^#' {
+        '^\s*#' {
             continue
         }
 
         # Sections are in brackets: []
-        '^\[(.+)\]$' {
+        '^\s*\[(.+)\]\s*$' {
             # Remove any spaces, double quotes and single quotes around the section name
             $section = $Matches[1].ToString().Trim(' ', '"', '''', [Char]0x09)
             $ini[$section] = @{}
         }
 
-        # Settings follow after: =
-        '^(.+)\s?=\s?(.*)$' {
+        # Settings follow after the first =, there may be another one in an inline comment
+        '^([^=]+)=(.*)$' {
+            # No [section] found, error
+            if ([String]::IsNullOrWhiteSpace($section)) {
+                throw('The setting "' + $Matches[1].Trim() + '" does not belong to a [section]. Maybe the file is still from an older version.')
+            }
+
             $setting = $null
             $name, $value = $Matches[1..2]
             $name  = $name.ToString().Trim(' ', '"', '''', [Char]0x09)
@@ -4719,7 +4833,7 @@ function Import-Settings {
                     # Split the string by comma or space and add each entry as an integer
                     $value -Split '\s*,\s*|\s+' | ForEach-Object {
                         if ($_.Length -gt 0) {
-                            $thisSetting += [Int] $_
+                            $thisSetting += Convert-SettingToNumber $name $_
                         }
                     }
 
@@ -4788,7 +4902,7 @@ function Import-Settings {
                 $possibleTests = $stressTestPrograms.ycruncher.availableTests
                 $selectedTests = @()
 
-                if ($ini['General']['stressTestProgram']) {
+                if ($ini['General'] -and $ini['General']['stressTestProgram']) {
                     if ($ini['General']['stressTestProgram'] -eq 'ycruncher_old') {
                         $possibleTests = $stressTestPrograms.ycruncher_old.availableTests
                     }
@@ -4824,7 +4938,7 @@ function Import-Settings {
                     $thisSetting = $defaultVoltageIncrementValues[$cpuType]
                 }
                 else {
-                    $thisSetting = [Int] $value
+                    $thisSetting = Convert-SettingToNumber $name $value
                 }
 
                 $setting = $thisSetting
@@ -4837,24 +4951,7 @@ function Import-Settings {
 
                 # For runtimePerCore, parse the string (seconds, minutes, hours)
                 if ($name -eq 'runtimePerCore') {
-                    $valueLower = $value.ToLowerInvariant()
-
-                    # It can be set to "auto"
-                    if ($valueLower -eq 'auto') {
-                        $thisSetting = 'auto'
-                    }
-
-                    # Parse the hours, minutes, seconds
-                    elseif ($valueLower.indexOf('h') -ge 0 -or $valueLower.indexOf('m') -ge 0 -or $valueLower.indexOf('s') -ge 0) {
-                        $null = $valueLower -Match '(?-i)((?<hours>\d+(\.\d+)*)h)*\s*((?<minutes>\d+(\.\d+)*)m)*\s*((?<seconds>\d+(\.\d+)*)s)*'
-                        $seconds = [Double] $Matches['hours'] * 60 * 60 + [Double] $Matches['minutes'] * 60 + [Double] $Matches['seconds']
-                        $thisSetting = [Int] $seconds
-                    }
-
-                    # Treat the value as seconds
-                    else {
-                        $thisSetting = [Int] $value
-                    }
+                    $thisSetting = Convert-RuntimePerCoreSetting $value
                 }
 
 
@@ -4872,31 +4969,66 @@ function Import-Settings {
 
                 # Decimal values
                 elseif ($settingsWithDecimals -contains $name -and $value -and ![String]::IsNullOrWhiteSpace($value)) {
-                    $thisSetting = [Decimal] $value
+                    $thisSetting = Convert-SettingToNumber $name $value ([Decimal])
                 }
 
 
                 # Any not specially mentioned settings are integer values
                 elseif ($value -and ![String]::IsNullOrWhiteSpace($value)) {
-                    $thisSetting = [Int] $value
+                    $thisSetting = Convert-SettingToNumber $name $value
                 }
 
                 $setting = $thisSetting
             }
 
-            # No [section] found, error
-            if (!$section -or [String]::IsNullOrWhiteSpace($section)) {
-                Write-ColorText('FATAL ERROR: Invalid config file "' + $filePath + '" detected!') Red
-                Write-ColorText('Maybe your config file is still from an older version.') Red
-                Write-ColorText('Please delete your config.ini file and try again.') Red
-                Exit-WithFatalError
-            }
-
             $ini[$section][$name] = $setting
+        }
+
+        # Not a comment, a section or a setting, e.g. because the = is missing
+        default {
+            if ($_ -Match '\w') {
+                Write-ColorText('WARNING: Ignoring this line of the config file, because it is not a valid setting: ' + $_) Yellow
+            }
         }
     }
 
     return $ini
+}
+
+
+
+<#
+.DESCRIPTION
+    Import the settings from a config file of the user
+    If the file contains an invalid value, the script stops and leaves the file as it is
+    Continuing with the default settings instead would run a completely different test
+.PARAMETER filePath
+    [String] The path to the config file
+.OUTPUTS
+    [HashTable] A hashtable holding the settings
+#>
+function Import-UserSettings {
+    param(
+        [Parameter(Mandatory=$true)] [String] $filePath
+    )
+
+    try {
+        $userSettings = Import-Settings $filePath
+
+        # It may be corrupted if the computer immediately crashed when saving due to unstable settings
+        if ($userSettings.Count -lt 1) {
+            throw('It does not contain any settings, so it seems to be corrupted. Please delete it to start with the default settings.')
+        }
+
+        return $userSettings
+    }
+    catch {
+        $errorText  = 'There is a problem with the config file "' + $filePath + '":'
+        $errorText += [Environment]::NewLine + $_
+        $errorText += [Environment]::NewLine + 'The file has not been changed. Please correct it and start CoreCycler again.'
+
+        Exit-WithFatalError -text $errorText
+    }
 }
 
 
@@ -4942,73 +5074,26 @@ function Get-Settings {
 
 
     # Read the config.ini file
-    try {
-        $userSettings = Import-Settings $configUserPath
-    }
-
-    # Couldn't get the a valid content from the config.ini, create the file with the default values
-    catch {
-        Write-DebugText('Error when reading the user settings')
-        Write-ColorText('WARNING: config.ini corrupted, replacing with default values!') Yellow
-
-        if (!(Test-Path -LiteralPath $configDefaultPath -PathType Leaf)) {
-            Exit-WithFatalError -text 'Neither config.ini nor default.config.ini found!'
-        }
-
-        [System.IO.File]::WriteAllLines($configUserPath, $DEFAULT_SETTINGS_STRING)
-        $userSettings = Import-Settings $configUserPath
-    }
+    $userSettings = Import-UserSettings $configUserPath
 
 
     # Check if we should use a custom config file, and if the file exists
-    if ($userSettings['General']['useConfigFile'] -and $userSettings['General']['useConfigFile'].ToString().Trim(' ', '"', '''', [Char]0x09).Length -gt 0) {
+    if ($userSettings['General'] -and $userSettings['General']['useConfigFile'] -and $userSettings['General']['useConfigFile'].ToString().Trim(' ', '"', '''', [Char]0x09).Length -gt 0) {
         $customConfigPath = $PSScriptRoot + '\' + $userSettings['General']['useConfigFile']
 
         Write-Text('A custom config file was provided:')
         Write-Text($customConfigPath)
 
-        try {
-            if (Test-Path -LiteralPath $customConfigPath -PathType Leaf) {
-                # Overwrite the already parsed settings
-                $userSettings = Import-Settings $customConfigPath
+        if (Test-Path -LiteralPath $customConfigPath -PathType Leaf) {
+            # Overwrite the already parsed settings
+            $userSettings = Import-UserSettings $customConfigPath
 
-                # Store the path in the global variable
-                $Script:customConfigPath = $customConfigPath
-            }
-            else {
-                Write-Text('Couldn''t find the custom config file, using the values from the config.ini!')
-            }
+            # Store the path in the global variable
+            $Script:customConfigPath = $customConfigPath
         }
-
-        # The custom config file existed, but couldn't be parsed correctly
-        catch {
-            Write-ColorText('WARNING: "' + $customConfigPath + '" is corrupted!') Yellow
-            Write-ColorText('         Using the values from the config.ini instead') Yellow
-            Write-Text('')
-            Write-ColorText('Error: ' + $_) Yellow
+        else {
+            Write-Text('Couldn''t find the custom config file, using the values from the config.ini!')
         }
-    }
-
-
-    # Check if the config.ini contained valid setting
-    # It may be corrupted if the computer immediately crashed when saving due to unstable settings
-    try {
-        foreach ($entry in $userSettings.GetEnumerator()) {
-        }
-    }
-
-    # Couldn't get the a valid content from the config.ini, replace it with the default
-    catch {
-        Write-DebugText('Couldn''t get valid settings from config.ini')
-        Write-ColorText('WARNING: config.ini corrupted, replacing with default values!') Yellow
-        Write-ColorText($_) Yellow
-
-        if (!(Test-Path -LiteralPath $configDefaultPath -PathType Leaf)) {
-            Exit-WithFatalError -text 'Neither config.ini nor default.config.ini found!'
-        }
-
-        [System.IO.File]::WriteAllLines($configUserPath, $DEFAULT_SETTINGS_STRING)
-        $userSettings = Import-Settings $configUserPath
     }
 
 
@@ -5017,6 +5102,16 @@ function Get-Settings {
 
     foreach ($sectionEntry in $userSettings.GetEnumerator()) {
         foreach ($userSetting in $sectionEntry.Value.GetEnumerator()) {
+            if (!$settings[$sectionEntry.Name]) {
+                throw('Found an unexpected section in the config: [' + $sectionEntry.Name + ']')
+            }
+
+            # The default value of a misspelled setting is being used, so the user needs to know about it
+            if (!$settings[$sectionEntry.Name].ContainsKey($userSetting.Name)) {
+                Write-ColorText('WARNING: Ignoring the unknown setting "' + $userSetting.Name + '" in the [' + $sectionEntry.Name + '] section of the config file!') Yellow
+                continue
+            }
+
             # No empty values (except empty arrays)
             if (
                 ($null -ne $userSetting.Value -and ![String]::IsNullOrWhiteSpace($userSetting.Value)) -or
@@ -5025,10 +5120,6 @@ function Get-Settings {
                 # Allow both ycruncher and y-cruncher
                 if ($userSetting.Name -eq 'stressTestProgram' -and $userSetting.Value.ToLowerInvariant() -eq 'y-cruncher') {
                     $userSetting.Value = 'ycruncher'
-                }
-
-                if (!$settings[$sectionEntry.Name]) {
-                    throw('Found an unexpected section in the config: [' + $sectionEntry.Name + ']')
                 }
 
                 $settings[$sectionEntry.Name][$userSetting.Name] = $userSetting.Value
@@ -5085,6 +5176,16 @@ function Get-Settings {
     # "auto" means we let y-cruncher decide = y-cruncher.exe
     # Override the variables
     if ($isYCruncher -or $isYCruncherOld) {
+        # Only use the tests that are available for the selected version, and let the user know about the other ones
+        $availableTests   = $stressTestPrograms[$settings.General.stressTestProgram]['availableTests']
+        $unavailableTests = @($settings.yCruncher.tests_original -Split '[\s,"'']+' | Where-Object { $_ -and $availableTests -notcontains $_ })
+        $settings.yCruncher.tests = @($settings.yCruncher.tests | Where-Object { $availableTests -contains $_ })
+
+        if ($unavailableTests.Count -gt 0) {
+            Write-ColorText('WARNING: These tests are not available for ' + $stressTestPrograms[$settings.General.stressTestProgram]['displayName'] + ' and will not be run: ' + ($unavailableTests -Join ', ')) Yellow
+        }
+
+
         # Allow shortcuts for y-cruncher
         if (!($Script:stressTestPrograms[$settings.General.stressTestProgram]['testModes'] -contains $settings.mode)) {
             Write-VerboseText('The settings mode from the config.ini was not found: ' + $settings.mode)
@@ -5350,9 +5451,19 @@ function Initialize-AutomaticTestMode {
     }
 
 
-    # We need PawnIO installed for Ryzen processors
+    # We need .NET and PawnIO installed for Ryzen processors, both are required by ryzen-smu-cli
     # Intel still uses WinRing0 for now
     if (!$isIntelProcessor) {
+        if (!(Test-IsDotNetInstalled)) {
+            Write-ColorText('FATAL ERROR: .NET 8 or newer could not be found on the system!') Red
+            Write-Text('')
+            Write-ColorText('The automatic voltage adjustment requires .NET to be able to set the Curve Optimizer values.') Yellow
+            Write-ColorText('You can download the .NET Runtime for Windows x64 here:') Yellow
+            Write-ColorText('https://dotnet.microsoft.com/en-us/download/dotnet/10.0') Cyan
+
+            Exit-WithFatalError
+        }
+
         if (!(Test-IsPawnIoInstalled)) {
             Write-Host('')
             Write-Host('FATAL ERROR: PawnIO could not be found on the system!') -ForegroundColor Red
@@ -5427,16 +5538,19 @@ function Initialize-AutomaticTestMode {
     }
 
 
-    # An empty value or "default" should use the currently assigned voltage values, so get them
+    # Get the currently applied voltage values, so that they can be restored when the script ends
+    if ($isIntelProcessor) {
+        $Script:voltageValuesBeforeTest      = @(Get-IntelVoltageOffset)
+        $Script:cacheVoltageOffsetBeforeTest = @(Get-IntelVoltageOffset 2)[0]
+    }
+    else {
+        $Script:voltageValuesBeforeTest = @(Get-CurveOptimizerValues)
+    }
+
+
+    # An empty value or "default" should use the currently assigned voltage values
     if ($voltageStartValuesArray.Count -eq 0 -or $voltageStartValuesArray[0].ToString().ToLowerInvariant() -eq 'default' -or $voltageStartValuesArray[0].ToString().ToLowerInvariant() -eq 'currentvalues') {
-        if ($isIntelProcessor) {
-            # Get the currently applied Intel voltage offset values
-            $voltageStartValuesArray = Get-IntelVoltageOffset
-        }
-        else {
-            # Get the currently applied Curve Optimizer values
-            $voltageStartValuesArray = Get-CurveOptimizerValues
-        }
+        $voltageStartValuesArray = $voltageValuesBeforeTest
     }
 
 
@@ -5684,12 +5798,17 @@ function Get-CurveOptimizerValues {
 <#
 .DESCRIPTION
     Set the new Curve Optimizer values
-.PARAMETER
-    [Void]
+.PARAMETER values
+    [Int[]] (optional) If provided, exactly these values will be set, instead of the current ones from the test
 .OUTPUTS
     [Void]
 #>
 function Set-CurveOptimizerValues {
+    param(
+        [Parameter(Mandatory=$false)] [Int[]] $values
+    )
+
+
     <#
     .DESCRIPTION
         Error handler function for the for loop
@@ -5723,8 +5842,12 @@ function Set-CurveOptimizerValues {
         }
 
 
+        if ($null -ne $values) {
+            $voltageValuesToUse = $values
+        }
+
         # If we only want to set the currently tested core, set the others to max($voltageValueForNotTestedCores, currentvalue)
-        if ($setVoltageOnlyForTestedCore) {
+        elseif ($setVoltageOnlyForTestedCore) {
             Write-DebugText('The flag to only set the voltage for the currently tested core is enabled')
             Write-DebugText('Currently tested core: ' + $Script:currentlyTestedCore)
             Write-DebugText('The original values:')
@@ -5798,6 +5921,8 @@ function Set-CurveOptimizerValues {
 
 
             if ($exitCode -ne 0) {
+                $msg = 'Program terminated unexpectedly. Exit Code: ' + $exitCode
+
                 if ($stdErr) {
                     $msg += [Environment]::NewLine + $stdErr
                 }
@@ -5806,8 +5931,7 @@ function Set-CurveOptimizerValues {
                     $msg += [Environment]::NewLine + $stdOut
                 }
 
-
-                Select-ErrorHandling ('Program terminated unexpectedly. Exit Code: ' + $exitCode)
+                Select-ErrorHandling $msg
             }
 
 
@@ -5830,12 +5954,26 @@ function Set-CurveOptimizerValues {
             }
 
 
-            Write-DebugText('Curve Optimizer values successfuly set:')
+            Write-DebugText('The output of the program:')
 
             $stdOutLines = @($stdOut -Split '\r?\n')
             $stdOutLines | ForEach-Object {
                 Write-DebugText($_)
             }
+
+
+            # The program doesn't notice if the processor has rejected a value, so check which values are really applied now
+            $Script:appliedCurveOptimizerValues = @(Get-CurveOptimizerValues)
+
+            if (($appliedCurveOptimizerValues -Join ',') -ne $coString) {
+                $msg  = 'The processor did not apply the values.'
+                $msg += [Environment]::NewLine + 'Values to set:  ' + $coString
+                $msg += [Environment]::NewLine + 'Current values: ' + ($appliedCurveOptimizerValues -Join ',')
+
+                Select-ErrorHandling $msg
+            }
+
+            Write-DebugText('Curve Optimizer values successfuly set')
 
 
             # Break the for loop if everything was succesful
@@ -5851,13 +5989,38 @@ function Set-CurveOptimizerValues {
 
 <#
 .DESCRIPTION
+    Check if the Curve Optimizer values that we have set are still applied
+    For example, some laptops reset them to the values from the BIOS after a while
+.OUTPUTS
+    [Bool] Also $false if the current values cannot be read
+#>
+function Test-CurveOptimizerValuesApplied {
+    try {
+        $currentValues = @(Get-CurveOptimizerValues)
+    }
+    catch {
+        Write-VerboseText($_)
+        return $false
+    }
+
+    return ($currentValues -Join ',') -eq ($appliedCurveOptimizerValues -Join ',')
+}
+
+
+
+<#
+.DESCRIPTION
     Get the currently applied Intel voltage offset
-.PARAMETER
-    [Void]
+.PARAMETER plane
+    [Int] (optional) 0 for the CPU core voltage, which is the default, or 2 for the CPU cache voltage
 .OUTPUTS
     [Int] The voltage offset
 #>
 function Get-IntelVoltageOffset {
+    param(
+        [Parameter(Mandatory=$false)] [Int] $plane = 0
+    )
+
     try {
         Write-DebugText('Trying to query for the Intel voltage offset values')
 
@@ -5915,14 +6078,13 @@ function Get-IntelVoltageOffset {
 
 
         # Try to parse the the voltage offset values
-        # We're only interested in the "Plane 0", which is the CPU core voltage
-        $coreVoltage = ($stdOut -Split '\r?\n') | Where-Object { $_ -Match 'Plane 0: (\-?\d+\.?\d*)' } | ForEach-Object { [Int][Math]::Round($Matches[1]) }
+        $voltageOffset = ($stdOut -Split '\r?\n') | Where-Object { $_ -Match ('Plane ' + $plane + ': (\-?\d+\.?\d*)') } | ForEach-Object { [Int][Math]::Round($Matches[1]) }
 
-        Write-DebugText('The queried and parsed Intel voltage offset value:')
-        Write-DebugText($coreVoltage)
+        Write-DebugText('The queried and parsed Intel voltage offset value for plane ' + $plane + ':')
+        Write-DebugText($voltageOffset)
 
         # Create an array for each core, maybe in the future we can set the voltage offset individually
-        return @($coreVoltage) * $numPhysCores
+        return @($voltageOffset) * $numPhysCores
     }
     catch {
         throw('Could not get the current Intel voltage offset value!' + [Environment]::NewLine + 'Reason: ' + $_)
@@ -5934,19 +6096,26 @@ function Get-IntelVoltageOffset {
 <#
 .DESCRIPTION
     Set the new Intel voltage offset value
-.PARAMETER
-    [Void]
+.PARAMETER value
+    [Int] (optional) The value to set, the default is the current one from the test
+.PARAMETER cacheValue
+    [Int] (optional) The value to set for the CPU cache, the default is the same value as for the CPU core
 .OUTPUTS
     [Void]
 #>
 function Set-IntelVoltageOffset {
+    param(
+        [Parameter(Mandatory=$false)] [Int] $value = $voltageCurrentValues[0],
+        [Parameter(Mandatory=$false)] [Int] $cacheValue = $value
+    )
+
     try {
         Write-DebugText('Trying to set the Intel voltage offset value:')
 
         # 0 = Core voltage offset
         # 2 = CPU Cache voltage offset
-        # Both values need to be set and need to be the same value
-        $argumentString = 'set --allow-overvolt --commit 0 ' + $voltageCurrentValues[0] + ' 2 ' + $voltageCurrentValues[0]
+        # Both values need to be set and need to be the same value for the test
+        $argumentString = 'set --allow-overvolt --commit 0 ' + $value + ' 2 ' + $cacheValue
 
         Write-VerboseText($argumentString)
 
@@ -6026,12 +6195,60 @@ function Set-IntelVoltageOffset {
     Sets the new Curve Optimizer / voltage offset values
 #>
 function Set-NewVoltageValues {
+    # We need to restore the values when the script ends, even if only some of them can be set now
+    $Script:voltageValuesModified = $true
+
     if ($useCurveOptimizer) {
         Set-CurveOptimizerValues
     }
     elseif ($useIntelVoltageAdjustment) {
         Set-IntelVoltageOffset
     }
+}
+
+
+
+<#
+.DESCRIPTION
+    Set the Curve Optimizer / voltage offset values back to the ones from before the test
+    If the current value is higher, keep it. The old one has either caused an error, or we don't know if it is stable
+    This is called while the script is ending, so it must not throw an error
+.OUTPUTS
+    [Void]
+#>
+function Restore-SafeVoltageValues {
+    # We haven't changed anything, or the values have already been restored
+    if (!$voltageValuesModified) {
+        return
+    }
+
+    $modeDescription = $(if ($useCurveOptimizer) { 'Curve Optimizer' } else { 'voltage offset' })
+
+    try {
+        $safeValues = @(for ($i = 0; $i -lt $voltageCurrentValues.Count; $i++) {
+            [Math]::Max([Int] $voltageValuesBeforeTest[$i], [Int] $voltageCurrentValues[$i])
+        })
+
+        if ($useCurveOptimizer) {
+            Set-CurveOptimizerValues $safeValues
+        }
+
+        # The CPU cache may have had a different voltage offset than the CPU core
+        else {
+            $safeValues = @($safeValues[0], [Math]::Max([Int] $cacheVoltageOffsetBeforeTest, [Int] $voltageCurrentValues[0]))
+            Set-IntelVoltageOffset $safeValues[0] $safeValues[1]
+        }
+
+        Write-ColorText('The ' + $modeDescription + ' values have been set back to: ' + ($safeValues -Join ', ')) Cyan
+    }
+    catch {
+        Write-ColorText('WARNING: Could not set the ' + $modeDescription + ' values back to the ones from before the test!') Yellow
+        Write-ColorText('The current values may be unstable, so please restart your computer.') Yellow
+        Write-ColorText($_) Yellow
+    }
+
+    # Not before this point, the script could still have exited, e.g. because of an error with the log file
+    $Script:voltageValuesModified = $false
 }
 
 
@@ -9492,7 +9709,14 @@ function Test-StressTestProgrammIsRunning {
     # Only treat this as a true error if the treatWheaWarningAsError setting was set
     if (!$stressTestError) {
         if ($settings.General.lookForWheaErrors -gt 0) {
-            $lastWheaError = Compare-WheaErrorEntries $coreStartDate
+            $newWheaErrors = @(Compare-WheaErrorEntries $coreStartDate)
+
+            # An error from the tested core takes precedence over the ones from other cores
+            $lastWheaError = $newWheaErrors | Where-Object { (Convert-WheaMessageToCoreId $_) -eq $actualCoreNumber } | Select-Object -First 1
+
+            if (!$lastWheaError) {
+                $lastWheaError = $newWheaErrors | Select-Object -First 1
+            }
 
             if ($lastWheaError) {
                 $timestamp = Get-Date -Format HH:mm:ss
@@ -9509,6 +9733,10 @@ function Test-StressTestProgrammIsRunning {
 
                 Write-DebugText('The core extracted APIC ID from the WHEA message: ' + $apicIdFromWheaMessage)
                 Write-DebugText('The core extracted from the WHEA message:         ' + $coreFromWheaMessage)
+
+                if ($newWheaErrors.Count -gt 1) {
+                    Write-ColorText('WARNING: There are ' + $newWheaErrors.Count + ' new WHEA errors, only showing the most relevant one') Magenta
+                }
 
 
                 # Depending on the settings, this is either a warning or an error
@@ -9574,7 +9802,7 @@ function Test-StressTestProgrammIsRunning {
                 $Script:numCoresWithWheaError = $coresWithWheaError.Count
 
                 # Count the number of errors per core
-                $Script:coresWithWheaErrorsCounter[$actualCoreNumber]++
+                $Script:coresWithWheaErrorsCounter[$actualCoreNumber] += $newWheaErrors.Count
             }
         }
     }
@@ -10392,15 +10620,6 @@ function Resolve-StressTestProgrammIsRunningError {
 
     # There is an error message
     if ($ExceptionObj.Exception -and $ExceptionObj.Exception.Message -eq 'StressTestError') {
-        if ($checkType -eq 'LAST_ERROR_CHECK') {
-            # Try to close the stress test program process if it is still running
-            Write-VerboseText('Trying to close the stress test program to re-start it')
-
-            # Set the flag to only stop the stress test program if possible
-            Close-StressTestProgram $true
-        }
-
-
         # If the stopOnError flag is set, stop at this point
         # But leave the stress test program open if possible
         # Only stop the testing process if we're not using Automatic Test Mode (fixes #110)
@@ -11379,10 +11598,16 @@ function Write-AppEventLog {
 <#
 .DESCRIPTION
     Get the last WHEA error, if any
+.PARAMETER maxEvents
+    [Int] (optional) The maximum number of errors to get, the most recent one comes first
 .OUTPUTS
-    [Object] The last WHEA error object, or a default object
+    [Object] The last WHEA error object(s), or a default object
 #>
 function Get-LastWheaError {
+    param(
+        [Parameter(Mandatory=$false)] [Int] $maxEvents = 1
+    )
+
     $defaultWheaObj = @{
         'TimeCreated' = -1
         'RecordId'    = -1
@@ -11395,7 +11620,7 @@ function Get-LastWheaError {
     }
 
     # TODO: Maybe use the coreStartTime filter here, to get only new entries since the core start time?
-    $lastWheaError = Get-WinEvent -FilterHashtable $filterHashTable -MaxEvents 1 -ErrorAction Ignore
+    $lastWheaError = Get-WinEvent -FilterHashtable $filterHashTable -MaxEvents $maxEvents -ErrorAction Ignore
 
     if ($lastWheaError) {
         return $lastWheaError
@@ -11408,11 +11633,11 @@ function Get-LastWheaError {
 
 <#
 .DESCRIPTION
-    Compare two WHEA errors, if they are the same or if there's a new one
+    Check if there are new WHEA errors since the last check
 .PARAMETER coreStartDate
     [DateTime] The start time of the most recent core test
 .OUTPUTS
-    Writes text if thers a new one since our last test
+    [Object[]] The new WHEA errors that have occurred since the core test has started, the most recent one first
 #>
 function Compare-WheaErrorEntries {
     param(
@@ -11435,15 +11660,33 @@ function Compare-WheaErrorEntries {
 
     Write-VerboseText('           New WHEA error found!')
 
-    # Store this new error
-    if ($lastWheaError.RecordId -ne $storedWheaError.RecordId) {
-        $Script:storedWheaError = $lastWheaError
-    }
+    # There can be more than one new error since the last check, and the most recent one isn't necessarily from the tested core
+    # So get all of them that have occurred after the current core test has started
+    $wheaErrors = @($lastWheaError)
 
-    # Check if we have a new WHEA error that has occurred after the current core test has started
-    if ($lastWheaError.TimeCreated -gt 0 -and $lastWheaError.TimeCreated -gt $coreStartDate) {
-        return $lastWheaError
-    }
+    do {
+        $numWheaErrors = $wheaErrors.Count
+        $newWheaErrors = @()
+
+        foreach ($wheaError in $wheaErrors) {
+            # Stop at the one we already know. The default object without any errors has a negative time
+            if ($wheaError.RecordId -eq $storedWheaError.RecordId -or $wheaError.TimeCreated -le 0 -or $wheaError.TimeCreated -le $coreStartDate) {
+                break
+            }
+
+            $newWheaErrors += $wheaError
+        }
+
+        # If all of them are new, there may be even more
+        if ($newWheaErrors.Count -eq $numWheaErrors) {
+            $wheaErrors = @(Get-LastWheaError ($numWheaErrors * 100))
+        }
+    } while ($wheaErrors.Count -gt $numWheaErrors)
+
+    # Store the most recent error, another one may have been added since the first check
+    $Script:storedWheaError = $(if ($newWheaErrors.Count -gt 0) { $newWheaErrors[0] } else { $lastWheaError })
+
+    return $newWheaErrors
 }
 
 
@@ -11564,6 +11807,15 @@ function Convert-WheaMessageToCoreId {
 
     # The apicId represents the logical core, i.e. the virtual CPU
     $apicId = Convert-WheaMessageToApicId $wheaErrorEntry
+
+    # Some WHEA entries don't contain a processor reference at all (e.g. a corrected memory error), for those the
+    # APIC ID cannot be determined and neither can the core
+    # Note that a hash table lookup with a key that doesn't exist returns $null, which would be cast to core 0 here,
+    # so we need to check this explicitly
+    if ($apicId -lt 0 -or !$coresInfo['apicIdToCore'].ContainsKey($apicId)) {
+        Write-DebugText('The APIC ID ' + $apicId + ' could not be resolved to a core')
+        return -1
+    }
 
     # Convert this to a physical core
     $coreId = [Int] $coresInfo['apicIdToCore'][$apicId]
@@ -12100,19 +12352,6 @@ if (!$hasDotNet3_5 -and !$hasDotNet4_0 -and !$hasDotNet4_x) {
     Write-Host('')
     Write-Host('You can download the .NET Framework here:') -ForegroundColor Yellow
     Write-Host('https://dotnet.microsoft.com/download/dotnet-framework') -ForegroundColor Cyan
-
-    Exit-WithFatalError
-}
-
-
-# Check if .NET 8 is installed
-# We need this for smu-ryzen-cli
-if (!(Test-IsDotNetInstalled)) {
-    Write-Host('')
-    Write-Host('FATAL ERROR: .NET 8 could not be found on the system!') -ForegroundColor Red
-    Write-Host('')
-    Write-Host('You can download .NET 8 for Windows x64 (the SDK or Runtime) here:') -ForegroundColor Yellow
-    Write-Host('https://dotnet.microsoft.com/en-us/download/dotnet/8.0') -ForegroundColor Cyan
 
     Exit-WithFatalError
 }
@@ -13272,7 +13511,8 @@ try {
         Write-Text('')
         Write-ColorText('┌─' + '────────────────────────────────────────────────────────────────────────────' + '─┐') Yellow DarkMagenta
         Write-ColorText('│ ' + 'Please note that the Curve Optimizer / voltage adjustments made here are not'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
-        Write-ColorText('│ ' + 'permanent and will be reverted once you restart the computer.'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
+        Write-ColorText('│ ' + 'permanent. When the script ends, each core gets its previous value again, or'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
+        Write-ColorText('│ ' + 'keeps the value of the test if that is higher. A restart reverts everything.'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
         Write-ColorText('│ ' + 'So once you''ve found your final settings, you should add them to your BIOS.'.PadRight(76, ' ') + ' │') Yellow DarkMagenta
         Write-ColorText('└─' + '────────────────────────────────────────────────────────────────────────────' + '─┘') Yellow DarkMagenta
         Write-Text('')
@@ -13631,6 +13871,7 @@ try {
             $cpuNumbersArray                     = @()
             $allPassedFFTs                       = [System.Collections.ArrayList]::new()
             $uniquePassedFFTs                    = [System.Collections.ArrayList]::new()
+            $numPassesPerFFTSize                 = @{}
             $allPassedTests                      = [System.Collections.ArrayList]::new()
             $uniquePassedTests                   = [System.Collections.ArrayList]::new()
             $proceedToNextCore                   = $false
@@ -14144,10 +14385,6 @@ try {
                 # PRIME95
                 # If the runtime per core is set to auto and we're running Prime95
                 # We need to check if all the FFT sizes have been tested
-                #
-                # TODO:
-                # There seems to be a problem with two threads, the FFT sizes sometimes seem to drift apart too much
-                # and causes the test to never finish
                 if ($useAutomaticRuntimePerCore -and $isPrime95) {
                     :LoopCheckForAutomaticRuntime while ($true) {
                         $timestamp = Get-Date -Format HH:mm:ss
@@ -14255,54 +14492,16 @@ try {
 
                             # Two threads require a special treatment
                             # We're looking for a "pair" (i.e. two passes) of the same FFT sizes in the log
+                            # The threads can drift apart, so there may be any number of other FFT sizes between the two passes
                             # But only if we're running on a core that actually supports two threads
                             # Otherwise it's handled like one thread (see above)
                             elseif ($settings.General.numberOfThreads -gt 1) {
-                                $numLinesWithSameFFTSize = 1
+                                $numPassesPerFFTSize[$currentResultLineEntry.Line]++
 
-                                # Does this line also appear in the last line of the log?
-                                $curCheckIndex = $allFFTLogEntries.Count - 1
+                                Write-DebugText('           The number of passes for this FFT size on this core: ' + $numPassesPerFFTSize[$currentResultLineEntry.Line])
 
-                                Write-DebugText(' -> $allFFTLogEntries.Count: ' + $allFFTLogEntries.Count)
-                                Write-DebugText('           Looking for:  ' + $currentResultLineEntry.Line)
-
-                                # For newer Prime95 versions, the lines do not match anymore
-                                # Example:
-                                # Self-test 4K (thread 2 of 2) passed!
-                                # Self-test 4K (thread 1 of 2) passed!
-
-                                # Go backwards through the log
-                                # It may be that the FFT sizes do not immediately follow each other
-                                # Limit the search area to x rows
-                                $i = 0
-                                $maxRowsToCheck = 6
-
-                                while ($curCheckIndex -ge 0 -and $allFFTLogEntries[$curCheckIndex]) {
-                                    $linesMatch = $currentResultLineEntry.Line -eq $allFFTLogEntries[$curCheckIndex].Line
-
-                                    Write-DebugText('           Line ' + $curCheckIndex.ToString().PadLeft(6, ' ') + ':  ' + $allFFTLogEntries[$curCheckIndex].Line + '  -> Match: ' + $linesMatch)
-
-                                    if ($linesMatch) {
-                                        Write-DebugText('           Both lines match, increasing the numLinesWithSameFFTSize counter')
-                                        $numLinesWithSameFFTSize++
-                                        break
-                                    }
-
-
-                                    # Limit the search to x rows
-                                    if ($i -eq $maxRowsToCheck) {
-                                        Write-DebugText('           Matching line not found within ' + $maxRowsToCheck + ' rows, aborting')
-                                        break
-                                    }
-
-                                    $curCheckIndex--
-                                    $i++
-                                }
-
-                                Write-DebugText('           The number of lines with the same FFT size: ' + $numLinesWithSameFFTSize)
-
-                                # If the number of same lines is uneven, we found the beginning of a pair
-                                if ($numLinesWithSameFFTSize % 2 -ne 0) {
+                                # If the number of passes is uneven, we found the beginning of a pair
+                                if ($numPassesPerFFTSize[$currentResultLineEntry.Line] % 2 -ne 0) {
                                     # We're ignoring this line
                                     Write-DebugText('           Found the beginning of a pair')
                                     Write-DebugText('           - Ignoring this line')
@@ -14314,27 +14513,6 @@ try {
                                     Write-DebugText('           - Inserting this FFT size')
                                     $insert = $true
                                 }
-                            }
-
-
-                            $previousFFTLogEntry = $null
-                            $previousFFTLogEntryLineNumber = 0
-
-                            if ($allFFTLogEntries.Count -gt 1) {
-                                $previousFFTLogEntry = $allFFTLogEntries | Select-Object -Last 1
-                                $previousFFTLogEntryLineNumber = $previousFFTLogEntry.LineNumber
-                            }
-
-                            # Store the entry itself
-                            Write-DebugText('           Line number of this entry:         ' + $currentResultLineEntry.LineNumber)
-                            Write-DebugText('           Line number of the previous entry: ' + $previousFFTLogEntryLineNumber)
-
-                            if (
-                                $allFFTLogEntries.Count -eq 0 -or `
-                                ($allFFTLogEntries.Count -gt 0 -and $currentResultLineEntry.LineNumber -ne $previousFFTLogEntryLineNumber)`
-                            ) {
-                                Write-DebugText('           + Adding this line to the allFFTLogEntries array')
-                                [Void] $allFFTLogEntries.Add($currentResultLineEntry)
                             }
 
 
@@ -14399,34 +14577,11 @@ try {
                         }
 
 
-                        # Continue to the next core if the flag was set
+                        # We will continue to the next core if the following error check doesn't find a problem
                         if ($proceedToNextCore) {
                             Write-DebugText('proceedToNextCore is set!')
-
-                            # Get the runtime for this core test
-                            $endDateThisCore  = Get-Date
-                            $differenceCore   = New-TimeSpan -Start $startDateThisCore -End $endDateThisCore
-                            $runtimeArrayCore = @()
-
-                            if ($differenceCore.Days -gt 0) {
-                                $runtimeArrayCore += ($differenceCore.Days.ToString() + 'd')
-                            }
-
-                            $runtimeArrayCore += ($differenceCore.Hours.ToString().PadLeft(2, '0') + 'h')
-                            $runtimeArrayCore += ($differenceCore.Minutes.ToString().PadLeft(2, '0') + 'm')
-                            $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
-                            $runTimeStringCore = $runtimeArrayCore -Join ' '
-
                             Write-VerboseText('')
                             Write-VerboseText('           The number of unique FFT sizes matches the number of FFT sizes for the preset!')
-                            Write-Text('           Test completed in ' + $runTimeStringCore)
-                            Write-Text('           All FFT sizes have been tested for this core, proceeding to the next one')
-
-                            if ($canUseWindowsEventLog) {
-                                Write-AppEventLog -type 'core_finished' -infoString1 $coreString -infoString2 ('Test completed in ' + $runTimeStringCore)
-                            }
-
-                            continue LoopCoreRunner
                         }
 
                         Write-DebugText('')
@@ -14633,33 +14788,10 @@ try {
                         }
 
 
-                        # Continue to the next core if the flag was set
+                        # We will continue to the next core if the following error check doesn't find a problem
                         if ($proceedToNextCore) {
-                            # Get the runtime for this core test
-                            $endDateThisCore  = Get-Date
-                            $differenceCore   = New-TimeSpan -Start $startDateThisCore -End $endDateThisCore
-                            $runtimeArrayCore = @()
-
-                            if ($differenceCore.Days -gt 0) {
-                                $runtimeArrayCore += ($differenceCore.Days.ToString() + 'd')
-                            }
-
-                            $runtimeArrayCore += ($differenceCore.Hours.ToString().PadLeft(2, '0') + 'h')
-                            $runtimeArrayCore += ($differenceCore.Minutes.ToString().PadLeft(2, '0') + 'm')
-                            $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
-                            $runTimeStringCore = $runtimeArrayCore -Join ' '
-
-
                             Write-VerboseText('')
                             Write-VerboseText('           The number of unique test names matches the number of the selected test names!')
-                            Write-Text('           Test completed in ' + $runTimeStringCore)
-                            Write-Text('           All tests have been run for this core, proceeding to the next one')
-
-                            if ($canUseWindowsEventLog) {
-                                Write-AppEventLog -type 'core_finished' -infoString1 $coreString -infoString2 ('Test completed in ' + $runTimeStringCore)
-                            }
-
-                            continue LoopCoreRunner
                         }
 
                         Write-DebugText('')
@@ -14694,13 +14826,25 @@ try {
                     # Continue to the next core
                     continue LoopCoreRunner
                 }   # End: catch
+
+
+                # The automatic runtime ends once everything has been tested without an error
+                if ($proceedToNextCore) {
+                    break
+                }
             }   # End: for ($checkNumber = 1; $checkNumber -le $cpuCheckIterations; $checkNumber++)
 
 
 
 
             # Wait for the remaining runtime
-            Start-Sleep -Seconds $runtimeRemaining
+            if (!$proceedToNextCore) {
+                Start-Sleep -Seconds $runtimeRemaining
+            }
+
+            # Check if this core was really running with the values that we have set
+            # This takes a moment and the test is still running, so do it before the last error check
+            $hasCorrectValues = (!$useCurveOptimizer -or (Test-CurveOptimizerValuesApplied))
 
             # One last check
             try {
@@ -14750,7 +14894,31 @@ try {
             $runtimeArrayCore += ($differenceCore.Seconds.ToString().PadLeft(2, '0') + 's')
             $runTimeStringCore = $runtimeArrayCore -Join ' '
 
+            # The test is worthless if the core wasn't running with the values that we have set
+            if (!$hasCorrectValues) {
+                Write-ColorText('           WARNING: Something else has changed the Curve Optimizer values during this test!') Yellow
+                Write-ColorText('           This test doesn''t count, setting the values again and proceeding to the next core') Yellow
+
+                Set-NewVoltageValues
+
+                $Script:coresWithIncompleteTest += $actualCoreNumber
+                continue LoopCoreRunner
+            }
+
+            # The automatic runtime has a time limit, but reaching it doesn't mean that this core has passed
+            if ($useAutomaticRuntimePerCore -and !$proceedToNextCore) {
+                Write-ColorText('           WARNING: The test was not completed in ' + $runTimeStringCore) Yellow
+                Write-ColorText('           Not all ' + $(if ($isPrime95) { 'FFT sizes have been tested' } else { 'tests have been run' }) + ' for this core, proceeding to the next one') Yellow
+
+                $Script:coresWithIncompleteTest += $actualCoreNumber
+                continue LoopCoreRunner
+            }
+
             Write-Text('           Test completed in ' + $runTimeStringCore)
+
+            if ($proceedToNextCore) {
+                Write-Text('           All ' + $(if ($isPrime95) { 'FFT sizes have been tested' } else { 'tests have been run' }) + ' for this core, proceeding to the next one')
+            }
 
             if ($canUseWindowsEventLog) {
                 Write-AppEventLog -type 'core_finished' -infoString1 $coreString -infoString2 ('Test completed in ' + $runTimeStringCore)
@@ -14878,6 +15046,8 @@ catch {
 # Although probably no output is generated for it anymore
 # Maybe the user wants to check the stress test program output after terminating the script
 finally {
+    $isCleaningUp = $true
+
     Write-DebugText('')
     Write-DebugText('┌─────────────────────────┐')
     Write-DebugText('│    THE FINALLY BLOCK    │')
@@ -14936,6 +15106,9 @@ finally {
     # The script has ended (in one way or another), so we don't need the reboot startup task and file anymore
     Remove-AutoModeScheduledTask
     Remove-AutoModeFile
+
+    # The values of the test may be unstable, especially for the cores that haven't been tested yet
+    Restore-SafeVoltageValues
 
 
     # Don't do anything after a fatal error

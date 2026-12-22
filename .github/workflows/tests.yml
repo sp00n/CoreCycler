@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # CoreCycler is started with Windows PowerShell 5.1 (powershell.exe) and not with PowerShell 7 (pwsh.exe)
+      - name: Run the tests
+        shell: powershell
+        run: .\tests\run-tests.ps1
+
+      - name: Check the scripts for errors
+        shell: pwsh
+        run: |
+          $scripts  = @('script-corecycler.ps1') + @((Get-ChildItem helpers, tests -Filter *.ps1).FullName)
+          $findings = @($scripts | ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Error, ParseError })
+          $findings | Format-Table -AutoSize -Wrap
+          exit $findings.Count
